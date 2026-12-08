@@ -1,6 +1,7 @@
 import { setDefaultResultOrder } from 'dns'
 import { readFile } from 'fs/promises'
 import { MatlabConnection } from './MatlabCommunicationManager'
+import Logger from '../logging/Logger'
 
 // Faye is already a language-server dependency and does not ship TypeScript types.
 // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -9,6 +10,14 @@ const { Client } = require('faye')
 export interface MatlabConnectionFiles {
     certificatePath: string
     apiKeyPath: string
+}
+
+interface BayeuxMessage {
+    id?: string
+    channel?: string
+    successful?: boolean
+    connectionType?: string
+    advice?: { timeout?: number }
 }
 
 export default class RegisteredMatlabConnection extends MatlabConnection {
@@ -34,6 +43,7 @@ export default class RegisteredMatlabConnection extends MatlabConnection {
         setDefaultResultOrder('ipv4first')
         this._client = new Client(url.href, { tls: { ca: certificate } })
         this._client.setHeader('mwapikey', apiKey)
+        this.traceTransportFailures()
 
         let timeout: NodeJS.Timeout | undefined
         try {
@@ -49,5 +59,38 @@ export default class RegisteredMatlabConnection extends MatlabConnection {
 
         this.setupConnectionCallbacks()
         this.onConnectionSuccess()
+    }
+
+    private traceTransportFailures (): void {
+        const pending = new Map<string, { kind: string, sentAt: number }>()
+        let transport = 'unknown'
+        let advisedTimeout: number | undefined
+        this._client.addExtension({
+            outgoing: (message: BayeuxMessage, forward: (message: BayeuxMessage) => void) => {
+                if (message.channel === '/meta/connect') {
+                    transport = message.connectionType ?? 'unknown'
+                }
+                if (message.id !== undefined) {
+                    const kind = message.channel?.startsWith('/meta/') === true ? message.channel : 'MATLAB message'
+                    pending.set(message.id, { kind, sentAt: Date.now() })
+                }
+                forward(message)
+            },
+            incoming: (message: BayeuxMessage, forward: (message: BayeuxMessage) => void) => {
+                if (message.id !== undefined && message.successful !== undefined) {
+                    pending.delete(message.id)
+                }
+                if (typeof message.advice?.timeout === 'number') {
+                    advisedTimeout = message.advice.timeout
+                }
+                forward(message)
+            }
+        })
+        this._client.on('transport:down', () => {
+            const now = Date.now()
+            const oldest = Array.from(pending.values()).slice(0, 4)
+                .map(({ kind, sentAt }) => `${kind} ${now - sentAt} ms`).join(', ')
+            Logger.warn(`MATLAB transport ${transport}, advertised timeout ${advisedTimeout ?? 'unspecified'} ms, pending ${pending.size}${oldest ? ` (${oldest})` : ''}`)
+        })
     }
 }

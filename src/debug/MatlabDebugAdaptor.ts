@@ -794,13 +794,16 @@ export default class MatlabDebugAdaptor {
     private _cleanup (): void {
         this._numberOfStackFrames = -1;
 
-        this._pendingStackPromise?.reject();
+        // These wait gates may have no consumer when MATLAB disconnects.
+        for (const pending of [this._pendingStackPromise, this._pendingSetBreakpointPromise, this._pendingTemporaryStackChangePromise]) {
+            if (pending) {
+                void pending.catch(() => {});
+                pending.reject();
+            }
+        }
         this._pendingStackPromise = undefined;
         this._followUpStackRequested = false;
-
-        this._pendingSetBreakpointPromise?.reject();
         this._pendingSetBreakpointPromise = undefined;
-        this._pendingTemporaryStackChangePromise?.reject();
         this._pendingTemporaryStackChangePromise = undefined;
 
         this._breakpointChangeListeners = [];
