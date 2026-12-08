@@ -80,7 +80,9 @@ export default class GraphicsPrewarmService {
 
         if (matlabRelease >= 'R2025a') {
             // This is only needed in R2025a and later
-            this.mvm.feval('matlab.desktop.internal.webdesktop', 0, ['-hidden'])
+            void this.mvm.feval('matlab.desktop.internal.webdesktop', 0, ['-hidden']).catch(() => {
+                Logger.warn('MATLAB graphics prewarming did not complete')
+            })
             Logger.log('Prewarming graphics')
         }
         this.hasPrewarmed = true

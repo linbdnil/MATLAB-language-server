@@ -32,7 +32,7 @@ export default class RegisteredMatlabConnection extends MatlabConnection {
         }
 
         setDefaultResultOrder('ipv4first')
-        this._client = new Client(url.href, { tls: { ca: certificate }, retry: 1 })
+        this._client = new Client(url.href, { tls: { ca: certificate } })
         this._client.setHeader('mwapikey', apiKey)
 
         let timeout: NodeJS.Timeout | undefined

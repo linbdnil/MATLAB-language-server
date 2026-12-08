@@ -48,6 +48,11 @@ export default class MVMServer {
             this._notificationService.sendNotification(Notification.MVMEvalComplete, {
                 requestId
             } as EvalResponse)
+        }, (reason: unknown) => {
+            this._notificationService.sendNotification(Notification.MVMEvalComplete, {
+                requestId,
+                error: reason instanceof Error ? reason.message : 'MATLAB did not return command completion.'
+            })
         });
     }
 
@@ -60,6 +65,11 @@ export default class MVMServer {
             this._notificationService.sendNotification(Notification.MVMFevalComplete, {
                 requestId,
                 result
+            } as FEvalResponse);
+        }, (reason: unknown) => {
+            this._notificationService.sendNotification(Notification.MVMFevalComplete, {
+                requestId,
+                result: { error: { id: 'MATLAB:RequestIncomplete', msg: reason instanceof Error ? reason.message : 'MATLAB did not return a function result.' } }
             } as FEvalResponse);
         });
     }
