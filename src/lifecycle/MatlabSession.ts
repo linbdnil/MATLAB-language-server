@@ -444,6 +444,7 @@ class RemoteMatlabSession extends AbstractMatlabSession {
             if (lifecycleEvent === LifecycleEventType.CONNECTED) {
                 this.notifyConnectionStatusChange(ConnectionState.CONNECTED)
             } else if (lifecycleEvent === LifecycleEventType.DISCONNECTED) {
+                Logger.warn('The existing MATLAB session transport went down')
                 this.shutdown('Remote MATLAB disconnected')
             }
         })

@@ -1,6 +1,7 @@
 // Copyright 2024-2026 The MathWorks, Inc.
 
 import NotificationService, { Notification } from '../notifications/NotificationService'
+import Logger from '../logging/Logger'
 import MVM, { IMVM, MatlabMVMConnectionState, EvalRequest, EvalResponse, FEvalRequest, FEvalResponse, BreakpointRequest, PromptState } from './impl/MVM'
 
 /**
@@ -49,6 +50,9 @@ export default class MVMServer {
                 requestId
             } as EvalResponse)
         }, (reason: unknown) => {
+            if (data.isUserEval) {
+                Logger.warn('MATLAB command ended without a completion response')
+            }
             this._notificationService.sendNotification(Notification.MVMEvalComplete, {
                 requestId,
                 error: reason instanceof Error ? reason.message : 'MATLAB did not return command completion.'

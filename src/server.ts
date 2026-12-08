@@ -5,7 +5,7 @@ import { InitializeParams, InitializeResult, TextDocuments, SemanticTokensReques
 import DocumentIndexer from './indexing/DocumentIndexer'
 import WorkspaceIndexer from './indexing/WorkspaceIndexer'
 import ClientCapabilitiesManager from './lifecycle/ClientCapabilitiesManager'
-import ConfigurationManager, { ConnectionTiming } from './lifecycle/ConfigurationManager'
+import ConfigurationManager, { Argument, ConnectionTiming } from './lifecycle/ConfigurationManager'
 import MatlabLifecycleManager from './lifecycle/MatlabLifecycleManager'
 import Logger from './logging/Logger'
 import { Actions, reportTelemetryAction } from './logging/TelemetryUtils'
@@ -66,8 +66,10 @@ export async function startServer (): Promise<void> {
     const workspaceIndexer = new WorkspaceIndexer(indexer)
     const documentIndexer = new DocumentIndexer(indexer, fileInfoIndex)
 
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    const graphicsPrewarmService = new GraphicsPrewarmService(mvm, ConfigurationManager)
+    // Registered sessions already have a MATLAB Desktop running.
+    if (!ConfigurationManager.getArgument(Argument.MatlabCertificatePath)) {
+        void new GraphicsPrewarmService(mvm, ConfigurationManager)
+    }
 
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     const testingService = new TestingService(matlabLifecycleManager, mvm)
