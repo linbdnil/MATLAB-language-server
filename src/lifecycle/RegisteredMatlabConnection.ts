@@ -6,6 +6,8 @@ import Logger from '../logging/Logger'
 // Faye is already a language-server dependency and does not ship TypeScript types.
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { Client } = require('faye')
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const { isValid: isValidBayeuxChannel } = require('faye/src/protocol/channel')
 
 export interface MatlabConnectionFiles {
     certificatePath: string
@@ -18,6 +20,7 @@ interface BayeuxMessage {
     successful?: boolean
     connectionType?: string
     advice?: { timeout?: number }
+    data?: unknown
 }
 
 export default class RegisteredMatlabConnection extends MatlabConnection {
@@ -45,7 +48,7 @@ export default class RegisteredMatlabConnection extends MatlabConnection {
         // The Desktop endpoint can leave WebSocket connect requests unanswered.
         this._client.disable('websocket')
         this._client.setHeader('mwapikey', apiKey)
-        this.traceTransportFailures()
+        this.configureBayeuxMessages()
 
         let timeout: NodeJS.Timeout | undefined
         try {
@@ -63,10 +66,11 @@ export default class RegisteredMatlabConnection extends MatlabConnection {
         this.onConnectionSuccess()
     }
 
-    private traceTransportFailures (): void {
+    private configureBayeuxMessages (): void {
         const pending = new Map<string, { kind: string, sentAt: number }>()
         let transport = 'unknown'
         let advisedTimeout: number | undefined
+        let loggedInvalidChannel = false
         this._client.addExtension({
             outgoing: (message: BayeuxMessage, forward: (message: BayeuxMessage) => void) => {
                 if (message.channel === '/meta/connect') {
@@ -84,6 +88,16 @@ export default class RegisteredMatlabConnection extends MatlabConnection {
                 }
                 if (typeof message.advice?.timeout === 'number') {
                     advisedTimeout = message.advice.timeout
+                }
+                if (message.data !== undefined &&
+                    (typeof message.channel !== 'string' || !isValidBayeuxChannel(message.channel))) {
+                    if (!loggedInvalidChannel) {
+                        Logger.warn('Ignored data on an invalid MATLAB Bayeux channel')
+                        loggedInvalidChannel = true
+                    }
+                    // Preserve any acknowledgement while keeping invalid data out of Faye's channel dispatcher.
+                    forward({ ...message, data: undefined })
+                    return
                 }
                 forward(message)
             }
