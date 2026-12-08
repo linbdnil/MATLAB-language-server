@@ -42,6 +42,8 @@ export default class RegisteredMatlabConnection extends MatlabConnection {
 
         setDefaultResultOrder('ipv4first')
         this._client = new Client(url.href, { tls: { ca: certificate } })
+        // The Desktop endpoint can leave WebSocket connect requests unanswered.
+        this._client.disable('websocket')
         this._client.setHeader('mwapikey', apiKey)
         this.traceTransportFailures()
 
