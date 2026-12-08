@@ -80,11 +80,14 @@ export default class MatlabLifecycleManager {
         }
 
         // Start a new session
-        if (shouldConnectToRemoteMatlab()) {
-            return await this.connectToRemoteMatlab()
-        } else {
-            return await this.connectToLocalMatlab()
+        const url = ConfigurationManager.getArgument(Argument.MatlabUrl)
+        const certificatePath = ConfigurationManager.getArgument(Argument.MatlabCertificatePath)
+        const apiKeyPath = ConfigurationManager.getArgument(Argument.MatlabApiKeyPath)
+        const release = ConfigurationManager.getArgument(Argument.MatlabRelease)
+        if (url || certificatePath || apiKeyPath || release) {
+            return await this.connectToRemoteMatlab(url, certificatePath, apiKeyPath, release)
         }
+        return await this.connectToLocalMatlab()
     }
 
     /**
@@ -151,9 +154,8 @@ export default class MatlabLifecycleManager {
      *
      * @returns The new MATLAB session
      */
-    private async connectToRemoteMatlab (): Promise<MatlabSession> {
-        const url = ConfigurationManager.getArgument(Argument.MatlabUrl)
-        this.connectionPromise = connectToMatlab(url)
+    private async connectToRemoteMatlab (url: string, certificatePath: string, apiKeyPath: string, release: string): Promise<MatlabSession> {
+        this.connectionPromise = connectToMatlab(url, certificatePath, apiKeyPath, release)
 
         return await new Promise<MatlabSession>((resolve, reject) => {
             this.connectionPromise?.then(matlabSession => {
@@ -171,16 +173,4 @@ export default class MatlabLifecycleManager {
             })
         })
     }
-}
-
-/**
- * Whether or not the language server should attempt to connect to an existing
- * MATLAB instance.
- *
- * @returns True if the language server should attempt to connect to an
- * already-running instance of MATLAB. False otherwise.
- */
-function shouldConnectToRemoteMatlab (): boolean {
-    // Assume we should connect to existing MATLAB if the matlabUrl startup flag has been provided
-    return Boolean(ConfigurationManager.getArgument(Argument.MatlabUrl))
 }

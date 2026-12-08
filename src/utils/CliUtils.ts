@@ -9,6 +9,9 @@ export interface CliArgs {
     [Argument.MatlabConnectionTiming]?: string
     [Argument.ShouldIndexWorkspace]?: boolean
     [Argument.MatlabUrl]?: string
+    [Argument.MatlabCertificatePath]?: string
+    [Argument.MatlabApiKeyPath]?: string
+    [Argument.MatlabRelease]?: string
     [Argument.SnippetIgnoreList]?: string
 }
 
@@ -39,6 +42,18 @@ function makeParser (): yargs.Argv<CliArgs> {
     }).option(Argument.MatlabUrl, {
         type: 'string',
         description: 'URL for communicating with an existing MATLAB instance',
+        requiresArg: true
+    }).option(Argument.MatlabCertificatePath, {
+        type: 'string',
+        description: 'TLS certificate file for a local MATLAB session',
+        requiresArg: true
+    }).option(Argument.MatlabApiKeyPath, {
+        type: 'string',
+        description: 'API key file for a local MATLAB session',
+        requiresArg: true
+    }).option(Argument.MatlabRelease, {
+        type: 'string',
+        description: 'Release of the existing MATLAB session, such as R2026b',
         requiresArg: true
     }).option(Argument.SnippetIgnoreList, {
         type: 'string',

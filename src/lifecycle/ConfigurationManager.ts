@@ -16,6 +16,9 @@ export enum Argument {
 
     // Advanced arguments
     MatlabUrl = 'matlabUrl',
+    MatlabCertificatePath = 'matlabCertificatePath',
+    MatlabApiKeyPath = 'matlabApiKeyPath',
+    MatlabRelease = 'matlabRelease',
 
     SnippetIgnoreList = 'snippetIgnoreList'
 }
@@ -29,6 +32,9 @@ export enum ConnectionTiming {
 interface CliArguments {
     [Argument.MatlabLaunchCommandArguments]: string
     [Argument.MatlabUrl]: string
+    [Argument.MatlabCertificatePath]: string
+    [Argument.MatlabApiKeyPath]: string
+    [Argument.MatlabRelease]: string
     [Argument.SnippetIgnoreList]: string
 }
 
@@ -86,6 +92,9 @@ export class ConfigurationManager {
         this.additionalArguments = {
             [Argument.MatlabLaunchCommandArguments]: cliArgs[Argument.MatlabLaunchCommandArguments] ?? '',
             [Argument.MatlabUrl]: cliArgs[Argument.MatlabUrl] ?? '',
+            [Argument.MatlabCertificatePath]: cliArgs[Argument.MatlabCertificatePath] ?? '',
+            [Argument.MatlabApiKeyPath]: cliArgs[Argument.MatlabApiKeyPath] ?? '',
+            [Argument.MatlabRelease]: cliArgs[Argument.MatlabRelease] ?? '',
             [Argument.SnippetIgnoreList]: cliArgs[Argument.SnippetIgnoreList] ?? ''
         }
     }
@@ -157,7 +166,7 @@ export class ConfigurationManager {
      * @param argument The argument
      * @returns The argument's value
      */
-    getArgument (argument: Argument.MatlabLaunchCommandArguments | Argument.MatlabUrl | Argument.SnippetIgnoreList): string {
+    getArgument (argument: keyof CliArguments): string {
         return this.additionalArguments[argument]
     }
 

@@ -7,6 +7,7 @@ import NotificationService, { Notification } from '../notifications/Notification
 import ConfigurationManager, { Argument } from './ConfigurationManager'
 import LifecycleNotificationHelper from './LifecycleNotificationHelper'
 import MatlabCommunicationManager, { LifecycleEventType, MatlabConnection } from './MatlabCommunicationManager'
+import RegisteredMatlabConnection from './RegisteredMatlabConnection'
 
 import * as chokidar from 'chokidar'
 import * as fsPromises from 'fs/promises'
@@ -211,16 +212,28 @@ async function startMatlabSession (environmentVariables: NodeJS.ProcessEnv): Pro
  *
  * @returns The MATLAB session
  */
-export async function connectToMatlab (url: string): Promise<MatlabSession> {
+export async function connectToMatlab (url: string, certificatePath = '', apiKeyPath = '', release = ''): Promise<MatlabSession> {
     LifecycleNotificationHelper.notifyConnectionStatusChange(ConnectionState.CONNECTING)
 
     const matlabSession = new RemoteMatlabSession()
 
-    const matlabConnection = await MatlabCommunicationManager.connectToExistingMatlab(url)
-    matlabSession.initialize(matlabConnection)
-
-    await matlabSession.startConnection()
-    return matlabSession
+    try {
+        if (!url || Boolean(certificatePath) !== Boolean(apiKeyPath)) {
+            throw new Error('Provide a MATLAB URL and either both credential files or neither')
+        }
+        if (certificatePath && !/^R20\d{2}[ab]$/.test(release)) {
+            throw new Error('Provide a valid MATLAB release for the local session')
+        }
+        const matlabConnection = certificatePath
+            ? new RegisteredMatlabConnection(url, { certificatePath, apiKeyPath })
+            : await MatlabCommunicationManager.connectToExistingMatlab(url)
+        matlabSession.initialize(matlabConnection, release)
+        await matlabSession.startConnection()
+        return matlabSession
+    } catch (error) {
+        matlabSession.shutdown('MATLAB connection failed')
+        throw error
+    }
 }
 
 /**
@@ -390,8 +403,9 @@ class LocalMatlabSession extends AbstractMatlabSession {
  * Represents a session with a (potentially) remote MATLAB instance over a URL.
  */
 class RemoteMatlabSession extends AbstractMatlabSession {
-    initialize (matlabConnection: MatlabConnection): void {
+    initialize (matlabConnection: MatlabConnection, release: string): void {
         this.matlabConnection = matlabConnection
+        this.matlabRelease = release || undefined
 
         this.setupListeners()
     }
