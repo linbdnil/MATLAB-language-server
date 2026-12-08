@@ -427,14 +427,20 @@ export default class MatlabDebugAdaptor {
             return;
         }
 
-        let canonicalizedPath : string;
         try {
-            canonicalizedPath = await this._getCanonicalPath(source.path);
-        } catch (e) {
-            this.sendResponse(response);
-            return;            
+            await this._applyBreakpoints(response, args, source.path);
+        } catch (error) {
+            response.success = false;
+            response.message = error instanceof Error ? error.message : 'MATLAB did not complete the breakpoint request.';
+        } finally {
+            this._clearPendingBreakpointsRequest();
         }
+        this.sendResponse(response);
+    }
 
+    private async _applyBreakpoints (response: DebugProtocol.SetBreakpointsResponse, args: DebugProtocol.SetBreakpointsArguments, sourcePath: string): Promise<void> {
+        const source = args.source as debug.Source;
+        const canonicalizedPath = await this._getCanonicalPath(sourcePath);
         const pathToSetOrClear = this._mapToPFile(canonicalizedPath, true);
 
         const newBreakpoints: BreakpointInfo[] = (args.breakpoints != null)
@@ -495,9 +501,11 @@ export default class MatlabDebugAdaptor {
                 }
             });
 
-            await this._mvm.setBreakpoint(pathToSetOrClear, newBreakpoint.info.lineNumber, newBreakpoint.info.condition);
-
-            listener.remove();
+            try {
+                await this._mvm.setBreakpoint(pathToSetOrClear, newBreakpoint.info.lineNumber, newBreakpoint.info.condition);
+            } finally {
+                listener.remove();
+            }
 
             if (matlabBreakpointInfos.length === 0) {
                 matlabBreakpointInfos.push(new BreakpointInfo(canonicalizedPath, newBreakpoint.info.lineNumber, undefined, 0))
@@ -511,8 +519,6 @@ export default class MatlabDebugAdaptor {
             response.body.breakpoints.push(breakpoint);
         }
 
-        this.sendResponse(response)
-        this._clearPendingBreakpointsRequest();
     }
 
     _mapToPFile (filePath: string, checkIfExists: boolean): string {
