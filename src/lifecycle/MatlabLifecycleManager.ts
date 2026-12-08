@@ -79,15 +79,15 @@ export default class MatlabLifecycleManager {
             })
         }
 
-        // Start a new session
+        // Use the supplied connection target, or launch a process owned by this server.
         const url = ConfigurationManager.getArgument(Argument.MatlabUrl)
         const certificatePath = ConfigurationManager.getArgument(Argument.MatlabCertificatePath)
         const apiKeyPath = ConfigurationManager.getArgument(Argument.MatlabApiKeyPath)
         const release = ConfigurationManager.getArgument(Argument.MatlabRelease)
         if (url || certificatePath || apiKeyPath || release) {
-            return await this.connectToRemoteMatlab(url, certificatePath, apiKeyPath, release)
+            return await this.connectToExternalMatlab(url, certificatePath, apiKeyPath, release)
         }
-        return await this.connectToLocalMatlab()
+        return await this.connectToManagedMatlab()
     }
 
     /**
@@ -129,7 +129,7 @@ export default class MatlabLifecycleManager {
      *
      * @returns The new MATLAB session
      */
-    private async connectToLocalMatlab (): Promise<MatlabSession> {
+    private async connectToManagedMatlab (): Promise<MatlabSession> {
         this.connectionPromise = launchNewMatlab(this)
 
         return await new Promise<MatlabSession>((resolve, reject) => {
@@ -150,11 +150,11 @@ export default class MatlabLifecycleManager {
     }
 
     /**
-     * Starts a new session with a MATLAB instance over a URL.
+     * Connects to an existing MATLAB process over a local or remote URL.
      *
      * @returns The new MATLAB session
      */
-    private async connectToRemoteMatlab (url: string, certificatePath: string, apiKeyPath: string, release: string): Promise<MatlabSession> {
+    private async connectToExternalMatlab (url: string, certificatePath: string, apiKeyPath: string, release: string): Promise<MatlabSession> {
         this.connectionPromise = connectToMatlab(url, certificatePath, apiKeyPath, release)
 
         return await new Promise<MatlabSession>((resolve, reject) => {

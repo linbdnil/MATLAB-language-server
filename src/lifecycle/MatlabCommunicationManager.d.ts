@@ -105,5 +105,12 @@ export declare abstract class MatlabConnection {
      */
     private _prependChannel;
 }
+export interface LocalMatlabConnectionOptions {
+    endpoint?: string;
+    transport?: 'auto' | 'long-polling';
+    waitForHandshake?: boolean;
+}
+/** Creates the official authenticated local client without starting a MATLAB process. */
+export declare function createLocalMatlabConnection(apiKey: string, options?: LocalMatlabConnectionOptions): MatlabConnection;
 declare const _default: MatlabCommunicationManager;
 export default _default;

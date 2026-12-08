@@ -6,8 +6,7 @@ import { Actions, reportTelemetryAction } from '../logging/TelemetryUtils'
 import NotificationService, { Notification } from '../notifications/NotificationService'
 import ConfigurationManager, { Argument } from './ConfigurationManager'
 import LifecycleNotificationHelper from './LifecycleNotificationHelper'
-import MatlabCommunicationManager, { LifecycleEventType, MatlabConnection } from './MatlabCommunicationManager'
-import RegisteredMatlabConnection from './RegisteredMatlabConnection'
+import MatlabCommunicationManager, { createLocalMatlabConnection, LifecycleEventType, MatlabConnection } from './MatlabCommunicationManager'
 
 import * as chokidar from 'chokidar'
 import * as fsPromises from 'fs/promises'
@@ -27,11 +26,14 @@ import ClientConnection from '../ClientConnection'
 import { WorkspaceFolder } from 'vscode-languageserver'
 import ClientCapabilitiesManager from './ClientCapabilitiesManager'
 
-interface MatlabStartupInfo {
-    pid: number
+interface LocalMatlabConnectionInfo {
     port: number
-    release: string
     certFile: string
+}
+
+interface MatlabStartupInfo extends LocalMatlabConnectionInfo {
+    pid: number
+    release: string
     sessionKey: string
 }
 
@@ -98,7 +100,7 @@ async function startMatlabSession (environmentVariables: NodeJS.ProcessEnv): Pro
     return await new Promise<MatlabSession>(async (resolve, reject) => {
         // Setup file watch for MATLAB starting
         const outFile = path.join(Logger.logDir, 'matlabls_conn.json')
-        const matlabSession = new LocalMatlabSession()
+        const matlabSession = new ManagedMatlabSession()
 
         const watcher = chokidar.watch(outFile, {
             persistent: true,
@@ -114,13 +116,13 @@ async function startMatlabSession (environmentVariables: NodeJS.ProcessEnv): Pro
 
             // Read startup info from file
             const connectionInfo = await readStartupInfo(outFile)
-            const { pid, release, port, certFile, sessionKey } = connectionInfo
+            const { release, sessionKey } = connectionInfo
 
             // Check if the launched MATLAB is supported. We do not abort the connection, as this may
             // be the user's desire and some functionality may work (althought it is not guaranteed).
             checkIfMatlabDeprecated(release)
 
-            matlabSession.startConnection(port, certFile, pid, release).then(() => {
+            matlabSession.startConnection(connectionInfo).then(() => {
                 LifecycleNotificationHelper.notifyConnectionStatusChange(ConnectionState.CONNECTED)
                 Logger.log(`MATLAB session ${matlabSession.sessionId} connected to ${release}`)
                 reportTelemetryAction(Actions.StartMatlab, release)
@@ -215,7 +217,7 @@ async function startMatlabSession (environmentVariables: NodeJS.ProcessEnv): Pro
 export async function connectToMatlab (url: string, certificatePath = '', apiKeyPath = '', release = ''): Promise<MatlabSession> {
     LifecycleNotificationHelper.notifyConnectionStatusChange(ConnectionState.CONNECTING)
 
-    const matlabSession = new RemoteMatlabSession()
+    const matlabSession = new ExternalMatlabSession()
 
     try {
         if (!url || Boolean(certificatePath) !== Boolean(apiKeyPath)) {
@@ -224,11 +226,29 @@ export async function connectToMatlab (url: string, certificatePath = '', apiKey
         if (certificatePath && !/^R20\d{2}[ab]$/.test(release)) {
             throw new Error('Provide a valid MATLAB release for the local session')
         }
-        const matlabConnection = certificatePath
-            ? new RegisteredMatlabConnection(url, { certificatePath, apiKeyPath })
-            : await MatlabCommunicationManager.connectToExistingMatlab(url)
-        matlabSession.initialize(matlabConnection, release)
-        await matlabSession.startConnection()
+        if (certificatePath) {
+            const endpoint = new URL(url)
+            if (endpoint.protocol !== 'https:' || !['localhost', '127.0.0.1', '[::1]'].includes(endpoint.hostname) ||
+                endpoint.pathname !== '/messageservice/async' || endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
+                throw new Error('Expected a local MATLAB HTTPS endpoint')
+            }
+            const [certificate, apiKeyFile] = await Promise.all([
+                fsPromises.stat(certificatePath), fsPromises.readFile(apiKeyPath, 'utf8')
+            ])
+            const apiKey = apiKeyFile.trim()
+            if (!certificate.isFile() || !certificate.size || !apiKey || /[\r\n]/.test(apiKey)) {
+                throw new Error('The MATLAB session credentials are incomplete')
+            }
+            const connection = createLocalMatlabConnection(apiKey, {
+                endpoint: endpoint.href, transport: 'long-polling', waitForHandshake: true
+            })
+            matlabSession.initialize(connection, release)
+            await matlabSession.startConnection({ port: Number(endpoint.port || 443), certFile: certificatePath })
+        } else {
+            const connection = await MatlabCommunicationManager.connectToExistingMatlab(url)
+            matlabSession.initialize(connection, release)
+            await matlabSession.startConnection()
+        }
         return matlabSession
     } catch (error) {
         matlabSession.shutdown('MATLAB connection failed')
@@ -252,14 +272,6 @@ export default interface MatlabSession {
      * Will emit a "shutdown" event when the session is terminated.
      */
     eventEmitter: EventEmitter
-
-    /**
-     * Instantiates the connection with MATLAB.
-     *
-     * @param args See {@link LocalMatlabSession#startConnection} and ${@link RemoteMatlabSession#startConnection}
-     * for specific details.
-     */
-    startConnection: (...args: unknown[]) => Promise<void>
 
     /**
      * Gets the connection with MATLAB.
@@ -300,8 +312,6 @@ abstract class AbstractMatlabSession implements MatlabSession {
         return this.matlabRelease ?? null
     }
 
-    abstract startConnection (...args: unknown[]): Promise<void>
-
     abstract shutdown (): void
 
     protected notifyConnectionStatusChange (status: ConnectionState): void {
@@ -315,9 +325,9 @@ abstract class AbstractMatlabSession implements MatlabSession {
 }
 
 /**
- * Represents a session with a locally installed MATLAB.
+ * Represents a local MATLAB process owned by the language server.
  */
-class LocalMatlabSession extends AbstractMatlabSession {
+class ManagedMatlabSession extends AbstractMatlabSession {
     private matlabProcess?: ChildProcess
     private matlabPid?: number
 
@@ -331,18 +341,15 @@ class LocalMatlabSession extends AbstractMatlabSession {
     /**
      * Instantiates the connection with MATLAB.
      *
-     * @param port MATLAB's secure port number
-     * @param certFile The file location for MATLAB's self-signed certificate
-     * @param matlabPid MATLAB's process ID
-     * @param matlabRelease The MATLAB release
+     * @param connectionInfo Connection details reported by the launched MATLAB process
      */
-    async startConnection (port: number, certFile: string, matlabPid: number, matlabRelease: string): Promise<void> {
-        this.matlabPid = matlabPid
-        this.matlabRelease = matlabRelease
+    async startConnection ({ port, certFile, pid, release }: MatlabStartupInfo): Promise<void> {
+        this.matlabPid = pid
+        this.matlabRelease = release
 
         if (this.matlabConnection == null) {
             Logger.error('Attempting to start connection to MATLAB without first initializing')
-            return await Promise.reject(new Error('LocalMatlabSession not initialized'))
+            return await Promise.reject(new Error('ManagedMatlabSession not initialized'))
         }
 
         return await this.matlabConnection.initialize(port, certFile)
@@ -400,9 +407,9 @@ class LocalMatlabSession extends AbstractMatlabSession {
 }
 
 /**
- * Represents a session with a (potentially) remote MATLAB instance over a URL.
+ * Represents an existing MATLAB process. Its connection may be local or remote.
  */
-class RemoteMatlabSession extends AbstractMatlabSession {
+class ExternalMatlabSession extends AbstractMatlabSession {
     initialize (matlabConnection: MatlabConnection, release: string): void {
         this.matlabConnection = matlabConnection
         this.matlabRelease = release || undefined
@@ -413,13 +420,13 @@ class RemoteMatlabSession extends AbstractMatlabSession {
     /**
      * Instantiates the connection with MATLAB.
      */
-    async startConnection (): Promise<void> {
+    async startConnection (connectionInfo?: LocalMatlabConnectionInfo): Promise<void> {
         if (this.matlabConnection == null) {
             Logger.error('Attempting to start connection to MATLAB without first initializing')
-            return await Promise.reject(new Error('RemoteMatlabSession not initialized'))
+            return await Promise.reject(new Error('ExternalMatlabSession not initialized'))
         }
 
-        return await this.matlabConnection?.initialize()
+        return await this.matlabConnection.initialize(connectionInfo?.port, connectionInfo?.certFile)
     }
 
     shutdown (shutdownMessage?: string): void {
@@ -445,7 +452,7 @@ class RemoteMatlabSession extends AbstractMatlabSession {
                 this.notifyConnectionStatusChange(ConnectionState.CONNECTED)
             } else if (lifecycleEvent === LifecycleEventType.DISCONNECTED) {
                 Logger.warn('The existing MATLAB session transport went down')
-                this.shutdown('Remote MATLAB disconnected')
+                this.shutdown('External MATLAB disconnected')
             }
         })
     }
