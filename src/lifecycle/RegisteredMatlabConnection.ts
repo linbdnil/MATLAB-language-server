@@ -8,6 +8,8 @@ import Logger from '../logging/Logger'
 const { Client } = require('faye')
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { isValid: isValidBayeuxChannel } = require('faye/src/protocol/channel')
+const matlabDebuggerChannelPrefix = '/eventmgr/1/::MathWorks::ExecutionEvents::'
+const fayeDebuggerChannelPrefix = '/eventmgr/1/_lsp_debug/'
 
 export interface MatlabConnectionFiles {
     certificatePath: string
@@ -21,9 +23,12 @@ interface BayeuxMessage {
     connectionType?: string
     advice?: { timeout?: number }
     data?: unknown
+    subscription?: string | string[]
 }
 
 export default class RegisteredMatlabConnection extends MatlabConnection {
+    private readonly debuggerChannels = new Map<string, string>()
+
     constructor (private readonly endpoint: string, private readonly files: MatlabConnectionFiles) {
         super()
     }
@@ -66,6 +71,17 @@ export default class RegisteredMatlabConnection extends MatlabConnection {
         this.onConnectionSuccess()
     }
 
+    subscribe (channel: string, callback: (message: unknown) => void): ReturnType<MatlabConnection['subscribe']> {
+        if (!channel.startsWith(matlabDebuggerChannelPrefix)) {
+            return super.subscribe(channel, callback)
+        }
+
+        // MATLAB uses colons in its debugger channels, which Faye cannot dispatch internally.
+        const alias = fayeDebuggerChannelPrefix + channel.slice(matlabDebuggerChannelPrefix.length)
+        this.debuggerChannels.set(`/matlab${alias}`, `/matlab${channel}`)
+        return super.subscribe(alias, callback)
+    }
+
     private configureBayeuxMessages (): void {
         const pending = new Map<string, { kind: string, sentAt: number }>()
         let transport = 'unknown'
@@ -80,7 +96,8 @@ export default class RegisteredMatlabConnection extends MatlabConnection {
                     const kind = message.channel?.startsWith('/meta/') === true ? message.channel : 'MATLAB message'
                     pending.set(message.id, { kind, sentAt: Date.now() })
                 }
-                forward(message)
+                const matlabChannel = typeof message.subscription === 'string' ? this.debuggerChannels.get(message.subscription) : undefined
+                forward(matlabChannel ? { ...message, subscription: matlabChannel } : message)
             },
             incoming: (message: BayeuxMessage, forward: (message: BayeuxMessage) => void) => {
                 if (message.id !== undefined && message.successful !== undefined) {
@@ -88,6 +105,14 @@ export default class RegisteredMatlabConnection extends MatlabConnection {
                 }
                 if (typeof message.advice?.timeout === 'number') {
                     advisedTimeout = message.advice.timeout
+                }
+                const prefix = `/matlab${matlabDebuggerChannelPrefix}`
+                if (typeof message.channel === 'string' && message.channel.startsWith(prefix)) {
+                    const alias = `/matlab${fayeDebuggerChannelPrefix}${message.channel.slice(prefix.length)}`
+                    if (this.debuggerChannels.get(alias) === message.channel) {
+                        forward({ ...message, channel: alias })
+                        return
+                    }
                 }
                 if (message.data !== undefined &&
                     (typeof message.channel !== 'string' || !isValidBayeuxChannel(message.channel))) {
