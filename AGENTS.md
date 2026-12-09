@@ -3,3 +3,9 @@
 - Codex 负责源码分析、实现、修复和测试编写。优先复用现有命令及已确认的工作流，默认只运行与修改直接相关的编译、lint 和定向测试。完工时提供可直接运行的后续验证命令与预期结果。
 - 全量回归、VSIX 打包、扩展安装、完整跨编辑器验收及 Git 提交或推送均按用户明确要求执行。包版本、依赖和 LS 子模块由维护者显式更新。
 - 通信、执行状态、进程生命周期等高风险改动，应增加必要的专项验证并说明原因。精简日志，保留必要的正确性检查，不操作科研 MATLAB Session。
+
+## Roadmap 协作
+
+- 两个 fork 共用 Extension 仓库 `concise` 分支的 [Roadmap](https://github.com/linbdnil/MATLAB-extension-for-vscode/blob/concise/docs/roadmap.md)。有 Extension checkout 时，优先读取其中的 `docs/roadmap.md`，以便纳入尚未发布的更新。
+- 每个新阶段开始前先查阅 Roadmap。独立 checkout 中若本地文档和远端链接均不可用，依据当前任务、LS 源码与 Git 历史继续，并注明路线图状态待核对。
+- 阶段完成后，在 Extension Roadmap 中依据实际实现和验收结果增量更新。阶段优先级由维护者决定，普通小型 Bug 修复无需强制更新。
