@@ -18,6 +18,7 @@ function setup () {
     let output: Promise<unknown> = Promise.resolve(undefined)
     const provider = new ExecutionCodeActionProvider(Object.assign(emitter, {
         isReady: () => true,
+        interrupt: () => {},
         getMatlabRelease: () => 'R2026b',
         eval: async (...args: unknown[]) => { calls.push(args); await output },
         feval: async (...args: unknown[]) => { calls.push(args); return await output }

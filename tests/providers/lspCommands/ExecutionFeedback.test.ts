@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
 import { CancellationToken, Connection, MessageType, Range, TextDocuments } from 'vscode-languageserver/node'
 import { TextDocument } from 'vscode-languageserver-textdocument'
-import ExecutionCodeActionProvider, { RUN_SECTION, RUN_SELECTION } from '../../../src/providers/lspCommands/ExecutionCodeActionProvider'
+import ExecutionCodeActionProvider, { INTERRUPT_SESSION, RUN_SECTION, RUN_SELECTION } from '../../../src/providers/lspCommands/ExecutionCodeActionProvider'
 import ExecuteCommandProvider from '../../../src/providers/lspCommands/ExecuteCommandProvider'
 import LspExecutionFeedback from '../../../src/providers/lspCommands/LspExecutionFeedback'
 
@@ -21,6 +21,7 @@ function setup () {
     const executionIds: string[] = []
     let next = deferred<unknown>()
     let calls = 0
+    let interrupts = 0
     let enabled = true
     const ready = (): void => { events.emit('promptChange', 'READY', true) }
     const connect = (): void => { events.emit('stateChange', 'connected'); ready() }
@@ -28,6 +29,7 @@ function setup () {
     const lookup = (): TextDocument => doc
     const provider = new ExecutionCodeActionProvider(Object.assign(events, {
         isReady: () => true,
+        interrupt: () => { interrupts++ },
         getMatlabRelease: () => 'R2026b',
         eval: async () => { calls++; return await next.promise },
         feval: async () => { calls++; return await next.promise }
@@ -48,6 +50,11 @@ function setup () {
     return {
         command: async (args: unknown[] | undefined, command = RUN_SELECTION) => await commands.handleExecuteCommand({ command, arguments: args }, { get: lookup } as TextDocuments<TextDocument>, CancellationToken.None),
         action, events, messages, phases, executionIds, connect, ready,
+        get interrupts () { return interrupts },
+        interruptAction: async () => (await provider.interruptAction({
+            textDocument: { uri: doc.uri }, range: Range.create(0, 0, 0, 7), context: { diagnostics: [] }
+        }, lookup))?.command?.arguments,
+        interrupt: async (args: unknown[] | undefined, cancelled = () => false) => await provider.interrupt(args, cancelled),
         execute: async (args: unknown[] | undefined, cancelled = () => false) => await provider.execute(args, lookup, cancelled),
         executeSection: async () => await provider.execute(await action(true), lookup, () => false, RUN_SECTION),
         replaceReply: () => { next = deferred<unknown>(); return next },
@@ -235,5 +242,64 @@ describe('MATLAB execution LSP progress', () => {
             h.feedback.notify(MessageType.Warning, 'client closed')
             assert.deepEqual(h.sent, [])
         }
+    })
+})
+
+describe('Standard MATLAB explicit interrupt', () => {
+    it('sends only one explicit interrupt and keeps the run and progress pending', async () => {
+        const h = setup()
+        const ticket = await h.action()
+        assert.equal(await h.interruptAction(), undefined)
+        let cancelled = false
+        const run = h.execute(ticket, () => cancelled)
+        await delay(0)
+        const action = await h.interruptAction()
+        assert.ok(action)
+        cancelled = true
+        await assert.rejects(h.interrupt(action, () => true), /cancelled/)
+        assert.equal(h.interrupts, 0)
+        assert.deepEqual(await h.command(action, INTERRUPT_SESSION), { status: 'interruptRequested' })
+        assert.equal((await h.interrupt(action)).status, 'refused')
+        assert.equal(h.interrupts, 1)
+        await assert.rejects(h.execute(ticket), /idle/)
+        assert.equal(h.phases.some(phase => phase.startsWith('end:')), false)
+        h.reply.resolve({})
+        assert.deepEqual(await run, { status: 'completed' })
+        assert.equal(h.phases.at(-1), 'end: Response settled')
+    })
+
+    it('rejects cached actions after idle, natural settlement, a new run and reconnect', async () => {
+        const h = setup()
+        const ticket = await h.action()
+        const first = h.execute(ticket)
+        await delay(0)
+        const old = await h.interruptAction()
+        assert.ok(old)
+        h.ready()
+        h.events.emit('promptChange', 'BUSY', false)
+        assert.equal(await h.interruptAction(), undefined)
+        assert.equal((await h.interrupt(old)).status, 'refused')
+        h.reply.resolve({})
+        await first
+        assert.equal((await h.interrupt(old)).status, 'refused')
+        h.ready()
+        h.replaceReply()
+        const second = h.execute(ticket)
+        const rejected = assert.rejects(second, /disconnected/)
+        await delay(0)
+        const later = await h.interruptAction()
+        assert.ok(later)
+        assert.notDeepEqual(later, old)
+        assert.equal((await h.interrupt(old)).status, 'refused')
+        h.events.emit('stateChange', 'disconnected')
+        h.connect()
+        await rejected
+        const thirdReply = h.replaceReply()
+        const third = h.execute(await h.action())
+        await delay(0)
+        assert.equal((await h.interrupt(later)).status, 'refused')
+        assert.equal(h.interrupts, 0)
+        thirdReply.resolve({})
+        await third
     })
 })

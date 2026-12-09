@@ -3,7 +3,7 @@
 import { CancellationToken, ExecuteCommandParams, Range, TextDocuments } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import LintingSupportProvider from '../linting/LintingSupportProvider'
-import ExecutionCodeActionProvider, { RUN_FILE, RUN_SECTION, RUN_SELECTION } from './ExecutionCodeActionProvider'
+import ExecutionCodeActionProvider, { INTERRUPT_SESSION, RUN_FILE, RUN_SECTION, RUN_SELECTION } from './ExecutionCodeActionProvider'
 
 import { ExecutionFailure, ExecutionOutcome } from './ExecutionOutcome'
 
@@ -14,6 +14,7 @@ interface LintSuppressionArgs {
 }
 
 export const MatlabLSCommands = {
+    INTERRUPT_SESSION,
     RUN_SELECTION,
     RUN_SECTION,
     RUN_FILE,
@@ -36,6 +37,8 @@ class ExecuteCommandProvider {
      */
     async handleExecuteCommand (params: ExecuteCommandParams, documentManager: TextDocuments<TextDocument>, token: CancellationToken): Promise<ExecutionOutcome | undefined> {
         switch (params.command) {
+            case INTERRUPT_SESSION:
+                return await this.execution.interrupt(params.arguments, () => token.isCancellationRequested)
             case RUN_SELECTION:
             case RUN_SECTION:
             case RUN_FILE:

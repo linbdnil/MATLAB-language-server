@@ -6,7 +6,7 @@ import MVM, { IMVM, MatlabMVMConnectionState, PromptState } from '../../mvm/impl
 import type { Capability } from '../../mvm/impl/RunOptions'
 import { sectionArguments, sectionAtLine } from './RunSection'
 import { fileTarget, prepareRunFile } from './RunFile'
-import { ExecutionFailure } from './ExecutionOutcome'
+import { ExecutionFailure, ExecutionOutcome } from './ExecutionOutcome'
 import type { ExecutionFeedback, ExecutionProgress } from './LspExecutionFeedback'
 
 export const RUN_SELECTION = 'matlabls.execution.runSelection'
@@ -16,6 +16,10 @@ export const RUN_SECTION_KIND = 'matlab.execution.runSection'
 
 export const RUN_FILE = 'matlabls.execution.runFile'
 export const RUN_FILE_KIND = 'matlab.execution.runFile'
+
+export const INTERRUPT_SESSION = 'matlabls.execution.interruptSession'
+const interruptKind = 'matlab.execution.interruptSession'
+const interruptTitle = 'MATLAB: Interrupt Session'
 
 const actions = {
     [RUN_FILE]: { title: 'MATLAB: Run File', kind: RUN_FILE_KIND },
@@ -93,6 +97,7 @@ interface ActiveExecution {
     id: string
     connectionGeneration: number
     submitted: boolean
+    interruptible: boolean
     progress?: ExecutionProgress
     disconnect: () => void
 }
@@ -118,7 +123,7 @@ export default class ExecutionCodeActionProvider {
     private pendingCommands = 0
     private commandSequence = 0
 
-    constructor (private readonly mvm: Pick<MVM, 'on' | 'isReady' | 'eval' | 'feval' | 'getMatlabRelease'>,
+    constructor (private readonly mvm: Pick<MVM, 'on' | 'isReady' | 'eval' | 'feval' | 'getMatlabRelease' | 'interrupt'>,
         private readonly enabled = async (refresh = false): Promise<boolean> =>
             await ConfigurationManager.isExecutionCodeActionsEnabled(refresh),
         private readonly getSections: (document: TextDocument) => readonly Range[] | undefined = () => undefined,
@@ -135,6 +140,8 @@ export default class ExecutionCodeActionProvider {
         })
         mvm.on(IMVM.Events.promptChange, (state: PromptState, idle: unknown) => {
             this.idle = this.connected && state === PromptState.READY && idle === true
+            // After an idle prompt, the session can start unrelated work even if the Run reply is late.
+            if (this.idle && this.active !== undefined) this.active.interruptible = false
             this.waitingForInput = this.connected && state === PromptState.INPUT
             this.reportActivity()
         })
@@ -161,6 +168,45 @@ export default class ExecutionCodeActionProvider {
         } finally {
             this.pendingCommands--
         }
+    }
+
+    private interruptTarget (): ActiveExecution | undefined {
+        const execution = this.active
+        if (execution?.interruptible === true && this.connected && this.mvm.isReady() &&
+            execution.connectionGeneration === this.connectionGeneration) return execution
+    }
+
+    async interruptAction (params: CodeActionParams, getDocument: (uri: string) => TextDocument | undefined): Promise<CodeAction | undefined> {
+        if (params.context.only !== undefined && !params.context.only.some(only =>
+            only === CodeActionKind.Empty || interruptKind === only || interruptKind.startsWith(only + '.'))) return
+        if (getDocument(params.textDocument.uri)?.languageId !== 'matlab' || this.interruptTarget() === undefined || !await this.enabled()) return
+        const execution = this.interruptTarget()
+        if (execution === undefined) return
+        return {
+            title: interruptTitle,
+            kind: interruptKind,
+            command: {
+                title: interruptTitle,
+                command: INTERRUPT_SESSION,
+                arguments: [execution.id, execution.connectionGeneration]
+            }
+        }
+    }
+
+    async interrupt (args: unknown[] | undefined, cancelled: () => boolean): Promise<ExecutionOutcome> {
+        if (args?.length !== 2 || typeof args[0] !== 'string' || typeof args[1] !== 'number' || !Number.isSafeInteger(args[1])) invalid()
+        const enabled = await this.enabled(true)
+        if (cancelled()) throw new ResponseError(LSPErrorCodes.RequestCancelled, 'Interrupt was cancelled before submission.')
+        const execution = this.interruptTarget()
+        if (!enabled || execution === undefined || args[0] !== execution.id || args[1] !== execution.connectionGeneration) {
+            const message = 'This action cannot interrupt the current MATLAB session. Request a new Code Action while MATLAB is executing.'
+            this.feedback?.notify(MessageType.Warning, message)
+            return { status: 'refused', message }
+        }
+        execution.interruptible = false
+        this.mvm.interrupt()
+        this.feedback?.notify(MessageType.Info, 'MATLAB session interrupt requested. MATLAB has not confirmed that execution stopped.')
+        return { status: 'interruptRequested' }
     }
 
     async action (params: CodeActionParams, getDocument: (uri: string) => TextDocument | undefined,
@@ -258,6 +304,7 @@ export default class ExecutionCodeActionProvider {
             id: randomUUID(),
             connectionGeneration: this.connectionGeneration,
             submitted: false,
+            interruptible: false,
             disconnect: () => {
                 disconnected = true
                 signalDisconnect()
@@ -286,12 +333,15 @@ export default class ExecutionCodeActionProvider {
                 }
                 this.idle = false
                 execution.submitted = true
+                execution.interruptible = true
                 this.reportActivity()
                 try {
                     return { kind: 'response', value: await run() }
                 } catch (error) {
                     if (error instanceof ResponseError) throw error
                     throw new ExecutionFailure('unknown', 'MATLAB execution completion could not be confirmed. The code may have run.')
+                } finally {
+                    execution.interruptible = false
                 }
             }
             const finished = await Promise.race([dispatch(), connectionLost])

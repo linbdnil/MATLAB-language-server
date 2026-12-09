@@ -387,7 +387,8 @@ export async function startServer (): Promise<void> {
         const getDocument = (uri: string): TextDocument | undefined => documentManager.get(uri)
         const action = await execution.action(params, getDocument)
         const fileAction = await execution.action(params, getDocument, RUN_FILE)
-        return [...lintActions, ...(action === undefined ? [] : [action]), ...(fileAction === undefined ? [] : [fileAction])]
+        const interrupt = await execution.interruptAction(params, getDocument)
+        return [...lintActions, ...(action === undefined ? [] : [action]), ...(fileAction === undefined ? [] : [fileAction]), ...(interrupt === undefined ? [] : [interrupt])]
     })
 
     /** --------------------  NAVIGATION SUPPORT   -------------------- **/

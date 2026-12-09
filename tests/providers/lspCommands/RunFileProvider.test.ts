@@ -38,6 +38,7 @@ async function fixture (directory: string) {
     const emitter = new EventEmitter()
     const provider = new ExecutionCodeActionProvider(Object.assign(emitter, {
         isReady: () => true,
+        interrupt: () => {},
         getMatlabRelease: () => 'R2026b',
         eval: async (command: string) => { evaluations.push(command) },
         feval: async (command: string) => {
@@ -60,6 +61,10 @@ async function fixture (directory: string) {
         action: async (command = RUN_FILE as string, only?: string[]) => await provider.action({
             textDocument: { uri }, range: command === RUN_SELECTION ? selection : cursor, context: { diagnostics: [], only }
         }, lookup, command === RUN_FILE ? RUN_FILE : undefined),
+        interrupt: async () => await provider.interrupt(['preflight', 0], () => false),
+        interruptAction: async () => await provider.interruptAction({
+            textDocument: { uri }, range: cursor, context: { diagnostics: [] }
+        }, lookup),
         run: async (args?: unknown[], command: typeof RUN_FILE | typeof RUN_SECTION | typeof RUN_SELECTION = RUN_FILE) =>
             await provider.execute(args, lookup, () => false, command)
     }
@@ -160,6 +165,8 @@ describe('Standard MATLAB Run File', () => {
             })
             const pending = h.run(file)
             await entered
+            assert.equal(await h.interruptAction(), undefined)
+            assert.equal((await h.interrupt()).status, 'refused')
             for (const command of [RUN_FILE, RUN_SECTION, RUN_SELECTION] as const) {
                 await assert.rejects(h.run((await h.action(command))?.command?.arguments, command), /idle/)
             }
