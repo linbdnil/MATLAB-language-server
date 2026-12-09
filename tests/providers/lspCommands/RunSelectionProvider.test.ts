@@ -69,7 +69,7 @@ describe('Standard MATLAB Run Selection', () => {
         await assert.rejects(h.execute([{ uri: 'file:///probe.m' }]), /Invalid/)
         assert.deepEqual(await h.execute(action?.command?.arguments), { status: 'completed' })
         assert.deepEqual(h.commands, [['😀\r\nx = 1;', true]])
-        await assert.rejects(h.execute(action?.command?.arguments), /already used/)
+        await assert.rejects(h.execute(action?.command?.arguments), /idle/)
     })
 
     it('rejects changed documents and reopened documents with reused version and content', async () => {

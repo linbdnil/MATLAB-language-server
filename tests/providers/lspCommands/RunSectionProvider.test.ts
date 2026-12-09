@@ -85,7 +85,7 @@ describe('Standard MATLAB Run Section', () => {
         assert.deepEqual(h.calls, [])
     })
 
-    it('uses the synced buffer and rejects stale, duplicate, reopened and cross-command snapshots', async () => {
+    it('uses the synced buffer and rejects stale, reopened and cross-command snapshots', async () => {
         const h = setup()
         h.enable(true)
         const stale = (await h.action(2))?.command?.arguments
@@ -105,7 +105,7 @@ describe('Standard MATLAB Run Section', () => {
         assert.deepEqual(await h.execute(current), { status: 'completed' })
         assert.deepEqual(h.calls[0], ['matlab.internal.editor.evaluateCode', 0,
             sectionArguments(h.document(), ranges[1], ranges, 'R2026b'), true, ['Debugging']])
-        await assert.rejects(h.execute(current), /already used/)
+        await assert.rejects(h.execute(current), /idle/)
     })
 
     it('rejects cross-command execution while either request is pending', async () => {

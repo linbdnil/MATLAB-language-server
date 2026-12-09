@@ -15,6 +15,7 @@ import FormatSupportProvider from './providers/formatting/FormatSupportProvider'
 import LintingSupportProvider from './providers/linting/LintingSupportProvider'
 import ExecuteCommandProvider, { MatlabLSCommands } from './providers/lspCommands/ExecuteCommandProvider'
 import ExecutionCodeActionProvider, { RUN_FILE } from './providers/lspCommands/ExecutionCodeActionProvider'
+import LspExecutionFeedback from './providers/lspCommands/LspExecutionFeedback'
 import NavigationSupportProvider from './providers/navigation/NavigationSupportProvider'
 import LifecycleNotificationHelper from './lifecycle/LifecycleNotificationHelper'
 import MVM, { IMVM, MatlabMVMConnectionState } from './mvm/impl/MVM'
@@ -73,7 +74,9 @@ export async function startServer (): Promise<void> {
     const indexer = new Indexer(matlabLifecycleManager, mvm, fileInfoIndex)
     const workspaceIndexer = new WorkspaceIndexer(indexer)
     const documentIndexer = new DocumentIndexer(indexer, fileInfoIndex)
-    const execution = new ExecutionCodeActionProvider(mvm, undefined, document => indexer.getDocumentSections(document))
+    let supportsWorkDoneProgress = false
+    const executionFeedback = new LspExecutionFeedback(connection, () => supportsWorkDoneProgress)
+    const execution = new ExecutionCodeActionProvider(mvm, undefined, document => indexer.getDocumentSections(document), executionFeedback)
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     const mvmServer = new MVMServer(mvm, NotificationService, (run, isUserEval) => execution.trackCommand(run, isUserEval))
 
@@ -127,6 +130,7 @@ export async function startServer (): Promise<void> {
     // Handles an initialization request
     connection.onInitialize((params: InitializeParams) => {
         ClientCapabilitiesManager.initialize(params.capabilities)
+        supportsWorkDoneProgress = params.capabilities.window?.workDoneProgress === true
 
         // Defines the capabilities supported by this language server
         const initResult: InitializeResult = {

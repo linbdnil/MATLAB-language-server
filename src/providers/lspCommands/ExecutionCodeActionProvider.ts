@@ -1,11 +1,13 @@
 import { randomUUID } from 'crypto'
-import { CodeAction, CodeActionKind, CodeActionParams, ErrorCodes, LSPErrorCodes, Position, Range, ResponseError } from 'vscode-languageserver/node'
+import { CodeAction, CodeActionKind, CodeActionParams, ErrorCodes, LSPErrorCodes, MessageType, Position, Range, ResponseError } from 'vscode-languageserver/node'
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import ConfigurationManager from '../../lifecycle/ConfigurationManager'
 import MVM, { IMVM, MatlabMVMConnectionState, PromptState } from '../../mvm/impl/MVM'
 import type { Capability } from '../../mvm/impl/RunOptions'
 import { sectionArguments, sectionAtLine } from './RunSection'
 import { fileTarget, prepareRunFile } from './RunFile'
+import { ExecutionFailure } from './ExecutionOutcome'
+import type { ExecutionFeedback, ExecutionProgress } from './LspExecutionFeedback'
 
 export const RUN_SELECTION = 'matlabls.execution.runSelection'
 export const RUN_SELECTION_KIND = 'matlab.execution.runSelection'
@@ -28,6 +30,7 @@ type ExecutionSnapshot = Snapshot & {
     text: string
     command: ExecutionCommand
     sectionRanges?: readonly Range[]
+    connectionGeneration: number
 }
 
 function readPosition (value: unknown): Position | undefined {
@@ -79,38 +82,74 @@ function sameRange (left: Range, right: Range): boolean {
 }
 
 function invalid (): never {
-    throw new ResponseError(ErrorCodes.InvalidParams, 'Invalid, expired, or already used MATLAB execution action. Request a new Code Action.')
+    throw new ResponseError(ErrorCodes.InvalidParams, 'Invalid or expired MATLAB execution action. Request a new Code Action.')
 }
 
 function refused (message: string): never {
-    throw new ResponseError(LSPErrorCodes.RequestFailed, message)
+    throw new ExecutionFailure('refused', message)
+}
+
+interface ActiveExecution {
+    id: string
+    connectionGeneration: number
+    submitted: boolean
+    progress?: ExecutionProgress
+    disconnect: () => void
+}
+
+function responseError (response: unknown): { message: string, structured: boolean } | undefined {
+    if (typeof response !== 'object' || response === null || !('error' in response)) return
+    const error = (response as { error: unknown }).error
+    if (error === undefined || error === null) return
+    if (typeof error === 'object') {
+        const { id, msg } = error as { id?: unknown, msg?: unknown }
+        if (typeof id === 'string' && id !== '' && typeof msg === 'string' && msg !== '') return { message: id + ': ' + msg, structured: true }
+    }
+    return { message: 'MATLAB returned an error response without details.', structured: false }
 }
 
 export default class ExecutionCodeActionProvider {
     private readonly snapshots = new Map<string, ExecutionSnapshot>()
     private connected = false
+    private connectionGeneration = 0
     private idle = false
-    private active = false
-    private disconnect?: () => void
+    private waitingForInput = false
+    private active?: ActiveExecution
     private pendingCommands = 0
     private commandSequence = 0
 
     constructor (private readonly mvm: Pick<MVM, 'on' | 'isReady' | 'eval' | 'feval' | 'getMatlabRelease'>,
         private readonly enabled = async (refresh = false): Promise<boolean> =>
             await ConfigurationManager.isExecutionCodeActionsEnabled(refresh),
-        private readonly getSections: (document: TextDocument) => readonly Range[] | undefined = () => undefined) {
+        private readonly getSections: (document: TextDocument) => readonly Range[] | undefined = () => undefined,
+        private readonly feedback?: ExecutionFeedback) {
         mvm.on(IMVM.Events.stateChange, (state: MatlabMVMConnectionState) => {
             this.connected = state === MatlabMVMConnectionState.CONNECTED
             this.idle = false
+            this.waitingForInput = false
             if (!this.connected) {
+                this.connectionGeneration++
                 this.snapshots.clear()
-                this.disconnect?.()
+                this.active?.disconnect()
             }
         })
         mvm.on(IMVM.Events.promptChange, (state: PromptState, idle: unknown) => {
             this.idle = this.connected && state === PromptState.READY && idle === true
+            this.waitingForInput = this.connected && state === PromptState.INPUT
+            this.reportActivity()
         })
-        mvm.on(IMVM.Events.inputPrompt, () => { this.idle = false })
+        mvm.on(IMVM.Events.inputPrompt, () => {
+            this.idle = false
+            this.waitingForInput = this.connected
+            this.reportActivity()
+        })
+    }
+
+    private reportActivity (): void {
+        const execution = this.active
+        if (!this.connected || execution === undefined) return
+        const phase = execution.submitted ? 'Submitted / Awaiting response' : 'Preparing'
+        execution.progress?.report(this.waitingForInput ? phase + ' · Session waiting for input' : phase)
     }
 
     async trackCommand<T> (run: () => Promise<T>, isUserEval: boolean): Promise<T> {
@@ -159,13 +198,25 @@ export default class ExecutionCodeActionProvider {
             const oldest = this.snapshots.keys().next()
             if (oldest.done !== true) this.snapshots.delete(oldest.value)
         }
-        this.snapshots.set(snapshot.id, { ...snapshot, command, document, text, sectionRanges })
+        this.snapshots.set(snapshot.id, { ...snapshot, command, document, text, sectionRanges, connectionGeneration: this.connectionGeneration })
         return { title, kind, command: { title, command, arguments: [snapshot] } }
     }
 
     async execute (args: unknown[] | undefined, getDocument: (uri: string) => TextDocument | undefined,
         cancelled: () => boolean, command: ExecutionCommand = RUN_SELECTION): Promise<{ status: 'completed' }> {
-        if (!await this.enabled(true)) refused('MATLAB execution Code Actions are disabled.')
+        if (!await this.enabled(true)) throw new ResponseError(LSPErrorCodes.RequestFailed, 'MATLAB execution Code Actions are disabled.')
+        try {
+            return await this.executeEnabled(args, getDocument, cancelled, command)
+        } catch (error) {
+            if (error instanceof ExecutionFailure) {
+                this.feedback?.notify(error.status === 'mvmError' ? MessageType.Error : MessageType.Warning, error.message)
+            }
+            throw error
+        }
+    }
+
+    private async executeEnabled (args: unknown[] | undefined, getDocument: (uri: string) => TextDocument | undefined,
+        cancelled: () => boolean, command: ExecutionCommand): Promise<{ status: 'completed' }> {
         if (cancelled()) throw new ResponseError(LSPErrorCodes.RequestCancelled, 'Execution was cancelled before submission.')
         if (!Array.isArray(args) || args.length !== 1) invalid()
         const arg = args[0]
@@ -176,7 +227,7 @@ export default class ExecutionCodeActionProvider {
             range === undefined || typeof id !== 'string') invalid()
         const saved = this.snapshots.get(id)
         const doc = getDocument(uri)
-        if (saved === undefined || doc !== saved.document || doc.languageId !== 'matlab' ||
+        if (saved === undefined || saved.connectionGeneration !== this.connectionGeneration || doc !== saved.document || doc.languageId !== 'matlab' ||
             doc.version !== version || saved.version !== version || saved.uri !== uri ||
             saved.command !== command || !sameRange(saved.range, range)) invalid()
         if (command === RUN_SELECTION && selectionText(doc, range) !== saved.text) invalid()
@@ -187,38 +238,41 @@ export default class ExecutionCodeActionProvider {
                 current.length !== original.length || !current.every((section, index) => sameRange(section, original[index]))) invalid()
         }
         if (!this.connected || !this.mvm.isReady()) refused('Connect MATLAB before running code.')
-        if (this.active || this.pendingCommands > 0 || !this.idle) refused('Wait until MATLAB reports an idle command prompt.')
+        if (this.active !== undefined || this.pendingCommands > 0 || !this.idle) refused('Wait until MATLAB reports an idle command prompt.')
 
-        let run = async (): Promise<void> => { await this.mvm.eval(saved.text, true) }
+        let run = async (): Promise<unknown> => await this.mvm.eval(saved.text, true)
+        const nativeSection = command === RUN_SECTION && saved.sectionRanges !== undefined
         if (command === RUN_SECTION && saved.sectionRanges !== undefined) {
             const matlabArgs = sectionArguments(doc, range, saved.sectionRanges, this.mvm.getMatlabRelease())
             if (matlabArgs === undefined) refused('MATLAB release is unavailable or unsupported for Run Section.')
-            run = async () => {
-                const result: unknown = await this.mvm.feval('matlab.internal.editor.evaluateCode', 0, matlabArgs, true, ['Debugging' as Capability])
-                if (typeof result === 'object' && result !== null && 'error' in result) {
-                    refused('MATLAB returned an error while evaluating the section. See the MATLAB output for details.')
-                }
-            }
+            run = async () => await this.mvm.feval('matlab.internal.editor.evaluateCode', 0, matlabArgs, true, ['Debugging' as Capability])
         }
 
-        this.snapshots.delete(id)
-        this.active = true
-        let submitted = false
-        let interrupted = false
         const sequence = this.commandSequence
-        const disconnected = new Promise<'disconnected'>(resolve => {
-            this.disconnect = () => {
-                interrupted = true
-                resolve('disconnected')
-            }
+        let disconnected = false
+        let signalDisconnect!: () => void
+        const connectionLost = new Promise<{ kind: 'disconnected' }>(resolve => {
+            signalDisconnect = () => { resolve({ kind: 'disconnected' }) }
         })
+        const execution: ActiveExecution = {
+            id: randomUUID(),
+            connectionGeneration: this.connectionGeneration,
+            submitted: false,
+            disconnect: () => {
+                disconnected = true
+                signalDisconnect()
+            }
+        }
+        execution.progress = this.feedback?.start(execution.id, actions[command].title)
+        this.active = execution
+        let ending = 'Execution rejected before submission'
         try {
-            const dispatch = async (): Promise<'completed'> => {
+            const dispatch = async (): Promise<{ kind: 'response', value: unknown }> => {
                 if (command === RUN_FILE) {
                     const target = fileTarget(uri)
                     if (target === undefined) invalid()
                     const check = (): void => {
-                        if (interrupted || !this.connected || !this.mvm.isReady()) refused('MATLAB disconnected before Run File was submitted.')
+                        if (disconnected || execution.connectionGeneration !== this.connectionGeneration || !this.connected || !this.mvm.isReady()) refused('MATLAB disconnected before Run File was submitted.')
                         if (cancelled()) throw new ResponseError(LSPErrorCodes.RequestCancelled, 'Execution was cancelled before submission.')
                         if (getDocument(uri) !== doc || doc.version !== version || doc.getText() !== saved.text) invalid()
                         if (this.pendingCommands > 0 || this.commandSequence !== sequence || !this.idle) refused('MATLAB activity changed while preparing Run File.')
@@ -228,24 +282,46 @@ export default class ExecutionCodeActionProvider {
                         if (!await this.enabled(true)) refused('MATLAB execution Code Actions are disabled.')
                     })
                     check()
-                    run = async () => { await this.mvm.eval(matlabCommand, true) }
+                    run = async () => await this.mvm.eval(matlabCommand, true)
                 }
                 this.idle = false
-                submitted = true
-                await run()
-                return 'completed'
+                execution.submitted = true
+                this.reportActivity()
+                try {
+                    return { kind: 'response', value: await run() }
+                } catch (error) {
+                    if (error instanceof ResponseError) throw error
+                    throw new ExecutionFailure('unknown', 'MATLAB execution completion could not be confirmed. The code may have run.')
+                }
             }
-            const finished = await Promise.race([dispatch(), disconnected])
-            if (finished === 'disconnected' || !this.connected) {
-                refused(submitted ? 'MATLAB disconnected during execution. The code may have run.' : 'MATLAB disconnected before Run File was submitted.')
+            const finished = await Promise.race([dispatch(), connectionLost])
+            if (finished.kind === 'disconnected' || disconnected || !this.connected) {
+                throw new ExecutionFailure(execution.submitted ? 'unknown' : 'refused', execution.submitted
+                    ? 'MATLAB disconnected during execution. The code may have run.'
+                    : 'MATLAB disconnected before Run File was submitted.')
+            }
+            ending = 'Response settled'
+            const details = responseError(finished.value)
+            if (nativeSection && typeof finished.value === 'object' && finished.value !== null && 'error' in finished.value) {
+                throw new ExecutionFailure('mvmError',
+                    'MATLAB returned an error while evaluating the section. MVM request error: ' +
+                    (details?.message ?? 'No error details were returned.'))
+            }
+            if (details !== undefined) {
+                const label = details.structured ? 'MATLAB reported an execution error: ' : 'MVM request error: '
+                this.feedback?.notify(MessageType.Error, label + details.message)
             }
             return { status: 'completed' }
         } catch (error) {
-            if (error instanceof ResponseError) throw error
-            refused(submitted ? 'MATLAB execution completion could not be confirmed. The code may have run.' : 'MATLAB could not confirm the Run File target before submission.')
+            if (execution.submitted && ending !== 'Response settled') ending = 'Execution result unknown'
+            if (error instanceof ResponseError) {
+                if (error.code === LSPErrorCodes.RequestCancelled) ending = 'Cancelled before submission'
+                throw error
+            }
+            throw error
         } finally {
-            this.disconnect = undefined
-            this.active = false
+            execution.progress?.end(ending)
+            if (this.active === execution) this.active = undefined
         }
     }
 }

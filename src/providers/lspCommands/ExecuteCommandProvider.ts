@@ -5,6 +5,8 @@ import { TextDocument } from 'vscode-languageserver-textdocument'
 import LintingSupportProvider from '../linting/LintingSupportProvider'
 import ExecutionCodeActionProvider, { RUN_FILE, RUN_SECTION, RUN_SELECTION } from './ExecutionCodeActionProvider'
 
+import { ExecutionFailure, ExecutionOutcome } from './ExecutionOutcome'
+
 interface LintSuppressionArgs {
     id: string
     range: Range
@@ -32,12 +34,18 @@ class ExecuteCommandProvider {
      * @param documentManager The text document manager
      * @param token The request cancellation token
      */
-    async handleExecuteCommand (params: ExecuteCommandParams, documentManager: TextDocuments<TextDocument>, token: CancellationToken): Promise<{ status: 'completed' } | undefined> {
+    async handleExecuteCommand (params: ExecuteCommandParams, documentManager: TextDocuments<TextDocument>, token: CancellationToken): Promise<ExecutionOutcome | undefined> {
         switch (params.command) {
             case RUN_SELECTION:
             case RUN_SECTION:
             case RUN_FILE:
-                return await this.execution.execute(params.arguments, uri => documentManager.get(uri), () => token.isCancellationRequested, params.command)
+                try {
+                    return await this.execution.execute(params.arguments, uri => documentManager.get(uri), () => token.isCancellationRequested, params.command)
+                } catch (error) {
+                    // The execution provider already sends the actionable notification.
+                    if (error instanceof ExecutionFailure) return { status: error.status, message: error.message }
+                    throw error
+                }
             case MatlabLSCommands.MLINT_SUPPRESS_ON_LINE:
             case MatlabLSCommands.MLINT_SUPPRESS_IN_FILE:
                 void this.handleLintingSuppression(params, documentManager)

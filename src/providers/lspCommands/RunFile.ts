@@ -2,7 +2,8 @@ import { realpath, open } from 'fs/promises'
 import path from 'path'
 import { fileURLToPath } from 'url'
 import { TextDecoder } from 'util'
-import { LSPErrorCodes, ResponseError } from 'vscode-languageserver'
+import { ResponseError } from 'vscode-languageserver'
+import { ExecutionFailure } from './ExecutionOutcome'
 import MVM from '../../mvm/impl/MVM'
 
 interface FileTarget { filename: string, name: string }
@@ -25,7 +26,7 @@ export function fileTarget (uri: string): FileTarget | undefined {
 }
 
 function refused (message: string): never {
-    throw new ResponseError(LSPErrorCodes.RequestFailed, message)
+    throw new ExecutionFailure('refused', message)
 }
 
 async function readSavedFile (filename: string, text: string): Promise<DiskSnapshot> {
