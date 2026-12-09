@@ -3,7 +3,7 @@
 import { CancellationToken, ExecuteCommandParams, Range, TextDocuments } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import LintingSupportProvider from '../linting/LintingSupportProvider'
-import ExecutionCodeActionProvider, { RUN_SECTION, RUN_SELECTION } from './ExecutionCodeActionProvider'
+import ExecutionCodeActionProvider, { RUN_FILE, RUN_SECTION, RUN_SELECTION } from './ExecutionCodeActionProvider'
 
 interface LintSuppressionArgs {
     id: string
@@ -14,6 +14,7 @@ interface LintSuppressionArgs {
 export const MatlabLSCommands = {
     RUN_SELECTION,
     RUN_SECTION,
+    RUN_FILE,
     MLINT_SUPPRESS_ON_LINE: 'matlabls.lint.suppress.line',
     MLINT_SUPPRESS_IN_FILE: 'matlabls.lint.suppress.file'
 }
@@ -35,6 +36,7 @@ class ExecuteCommandProvider {
         switch (params.command) {
             case RUN_SELECTION:
             case RUN_SECTION:
+            case RUN_FILE:
                 return await this.execution.execute(params.arguments, uri => documentManager.get(uri), () => token.isCancellationRequested, params.command)
             case MatlabLSCommands.MLINT_SUPPRESS_ON_LINE:
             case MatlabLSCommands.MLINT_SUPPRESS_IN_FILE:

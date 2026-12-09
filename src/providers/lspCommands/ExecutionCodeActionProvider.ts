@@ -5,13 +5,18 @@ import ConfigurationManager from '../../lifecycle/ConfigurationManager'
 import MVM, { IMVM, MatlabMVMConnectionState, PromptState } from '../../mvm/impl/MVM'
 import type { Capability } from '../../mvm/impl/RunOptions'
 import { sectionArguments, sectionAtLine } from './RunSection'
+import { fileTarget, prepareRunFile } from './RunFile'
 
 export const RUN_SELECTION = 'matlabls.execution.runSelection'
 export const RUN_SELECTION_KIND = 'matlab.execution.runSelection'
 export const RUN_SECTION = 'matlabls.execution.runSection'
 export const RUN_SECTION_KIND = 'matlab.execution.runSection'
 
+export const RUN_FILE = 'matlabls.execution.runFile'
+export const RUN_FILE_KIND = 'matlab.execution.runFile'
+
 const actions = {
+    [RUN_FILE]: { title: 'MATLAB: Run File', kind: RUN_FILE_KIND },
     [RUN_SELECTION]: { title: 'MATLAB: Run Selection', kind: RUN_SELECTION_KIND },
     [RUN_SECTION]: { title: 'MATLAB: Run Section', kind: RUN_SECTION_KIND }
 }
@@ -88,6 +93,7 @@ export default class ExecutionCodeActionProvider {
     private active = false
     private disconnect?: () => void
     private pendingCommands = 0
+    private commandSequence = 0
 
     constructor (private readonly mvm: Pick<MVM, 'on' | 'isReady' | 'eval' | 'feval' | 'getMatlabRelease'>,
         private readonly enabled = async (refresh = false): Promise<boolean> =>
@@ -108,6 +114,7 @@ export default class ExecutionCodeActionProvider {
     }
 
     async trackCommand<T> (run: () => Promise<T>, isUserEval: boolean): Promise<T> {
+        this.commandSequence++
         this.pendingCommands++
         if (isUserEval) this.idle = false
         try {
@@ -117,11 +124,12 @@ export default class ExecutionCodeActionProvider {
         }
     }
 
-    async action (params: CodeActionParams, getDocument: (uri: string) => TextDocument | undefined): Promise<CodeAction | undefined> {
+    async action (params: CodeActionParams, getDocument: (uri: string) => TextDocument | undefined,
+        explicitCommand?: typeof RUN_FILE): Promise<CodeAction | undefined> {
         const requestRange = readRange(params.range)
         if (requestRange === undefined) return
         // For a non-empty selection LSP does not identify the active endpoint.
-        const command = samePosition(requestRange.start, requestRange.end) ? RUN_SECTION : RUN_SELECTION
+        const command = explicitCommand ?? (samePosition(requestRange.start, requestRange.end) ? RUN_SECTION : RUN_SELECTION)
         const { title, kind } = actions[command]
         if ((params.context.only !== undefined && !params.context.only.some(only => only === CodeActionKind.Empty ||
             kind === only || kind.startsWith(only + '.'))) || !await this.enabled()) return
@@ -138,6 +146,9 @@ export default class ExecutionCodeActionProvider {
             if (sectionRanges === undefined) return
             text = document.getText()
             range = sectionAtLine(text, sectionRanges, requestRange.start.line)
+        } else if (command === RUN_FILE) {
+            if (fileTarget(document.uri) === undefined) return
+            text = document.getText()
         } else {
             text = selectionText(document, requestRange)
         }
@@ -192,17 +203,46 @@ export default class ExecutionCodeActionProvider {
 
         this.snapshots.delete(id)
         this.active = true
-        this.idle = false
+        let submitted = false
+        let interrupted = false
+        const sequence = this.commandSequence
         const disconnected = new Promise<'disconnected'>(resolve => {
-            this.disconnect = () => resolve('disconnected')
+            this.disconnect = () => {
+                interrupted = true
+                resolve('disconnected')
+            }
         })
         try {
-            const finished = await Promise.race([run().then(() => 'completed' as const), disconnected])
-            if (finished === 'disconnected' || !this.connected) refused('MATLAB disconnected during execution. The code may have run.')
+            const dispatch = async (): Promise<'completed'> => {
+                if (command === RUN_FILE) {
+                    const target = fileTarget(uri)
+                    if (target === undefined) invalid()
+                    const check = (): void => {
+                        if (interrupted || !this.connected || !this.mvm.isReady()) refused('MATLAB disconnected before Run File was submitted.')
+                        if (cancelled()) throw new ResponseError(LSPErrorCodes.RequestCancelled, 'Execution was cancelled before submission.')
+                        if (getDocument(uri) !== doc || doc.version !== version || doc.getText() !== saved.text) invalid()
+                        if (this.pendingCommands > 0 || this.commandSequence !== sequence || !this.idle) refused('MATLAB activity changed while preparing Run File.')
+                    }
+                    check()
+                    const matlabCommand = await prepareRunFile(this.mvm, target, saved.text, check, async () => {
+                        if (!await this.enabled(true)) refused('MATLAB execution Code Actions are disabled.')
+                    })
+                    check()
+                    run = async () => { await this.mvm.eval(matlabCommand, true) }
+                }
+                this.idle = false
+                submitted = true
+                await run()
+                return 'completed'
+            }
+            const finished = await Promise.race([dispatch(), disconnected])
+            if (finished === 'disconnected' || !this.connected) {
+                refused(submitted ? 'MATLAB disconnected during execution. The code may have run.' : 'MATLAB disconnected before Run File was submitted.')
+            }
             return { status: 'completed' }
         } catch (error) {
             if (error instanceof ResponseError) throw error
-            refused('MATLAB execution completion could not be confirmed. The code may have run.')
+            refused(submitted ? 'MATLAB execution completion could not be confirmed. The code may have run.' : 'MATLAB could not confirm the Run File target before submission.')
         } finally {
             this.disconnect = undefined
             this.active = false

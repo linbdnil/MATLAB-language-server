@@ -14,7 +14,7 @@ import CompletionSupportProvider from './providers/completion/CompletionSupportP
 import FormatSupportProvider from './providers/formatting/FormatSupportProvider'
 import LintingSupportProvider from './providers/linting/LintingSupportProvider'
 import ExecuteCommandProvider, { MatlabLSCommands } from './providers/lspCommands/ExecuteCommandProvider'
-import ExecutionCodeActionProvider from './providers/lspCommands/ExecutionCodeActionProvider'
+import ExecutionCodeActionProvider, { RUN_FILE } from './providers/lspCommands/ExecutionCodeActionProvider'
 import NavigationSupportProvider from './providers/navigation/NavigationSupportProvider'
 import LifecycleNotificationHelper from './lifecycle/LifecycleNotificationHelper'
 import MVM, { IMVM, MatlabMVMConnectionState } from './mvm/impl/MVM'
@@ -380,8 +380,10 @@ export async function startServer (): Promise<void> {
     /** --------------------  LINTING SUPPORT   -------------------- **/
     connection.onCodeAction(async params => {
         const lintActions = await lintingSupportProvider.handleCodeActionRequest(params)
-        const action = await execution.action(params, uri => documentManager.get(uri))
-        return action === undefined ? lintActions : [...(lintActions ?? []), action]
+        const getDocument = (uri: string): TextDocument | undefined => documentManager.get(uri)
+        const action = await execution.action(params, getDocument)
+        const fileAction = await execution.action(params, getDocument, RUN_FILE)
+        return [...lintActions, ...(action === undefined ? [] : [action]), ...(fileAction === undefined ? [] : [fileAction])]
     })
 
     /** --------------------  NAVIGATION SUPPORT   -------------------- **/
