@@ -3,12 +3,27 @@ import { CodeAction, CodeActionKind, CodeActionParams, ErrorCodes, LSPErrorCodes
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import ConfigurationManager from '../../lifecycle/ConfigurationManager'
 import MVM, { IMVM, MatlabMVMConnectionState, PromptState } from '../../mvm/impl/MVM'
+import type { Capability } from '../../mvm/impl/RunOptions'
+import { sectionArguments, sectionAtLine } from './RunSection'
 
 export const RUN_SELECTION = 'matlabls.execution.runSelection'
 export const RUN_SELECTION_KIND = 'matlab.execution.runSelection'
+export const RUN_SECTION = 'matlabls.execution.runSection'
+export const RUN_SECTION_KIND = 'matlab.execution.runSection'
+
+const actions = {
+    [RUN_SELECTION]: { title: 'MATLAB: Run Selection', kind: RUN_SELECTION_KIND },
+    [RUN_SECTION]: { title: 'MATLAB: Run Section', kind: RUN_SECTION_KIND }
+}
+type ExecutionCommand = keyof typeof actions
 
 interface Snapshot { uri: string, version: number, range: Range, id: string }
-type Selection = Snapshot & { document: TextDocument, text: string }
+type ExecutionSnapshot = Snapshot & {
+    document: TextDocument
+    text: string
+    command: ExecutionCommand
+    sectionRanges?: readonly Range[]
+}
 
 function readPosition (value: unknown): Position | undefined {
     if (typeof value !== 'object' || value === null) return
@@ -54,30 +69,35 @@ function selectionText (document: TextDocument, range: Range): string | undefine
     return selected.trim() === '' ? undefined : selected
 }
 
+function sameRange (left: Range, right: Range): boolean {
+    return samePosition(left.start, right.start) && samePosition(left.end, right.end)
+}
+
 function invalid (): never {
-    throw new ResponseError(ErrorCodes.InvalidParams, 'Invalid, expired, or already used MATLAB selection. Request a new Code Action.')
+    throw new ResponseError(ErrorCodes.InvalidParams, 'Invalid, expired, or already used MATLAB execution action. Request a new Code Action.')
 }
 
 function refused (message: string): never {
     throw new ResponseError(LSPErrorCodes.RequestFailed, message)
 }
 
-export default class RunSelectionProvider {
-    private readonly selections = new Map<string, Selection>()
+export default class ExecutionCodeActionProvider {
+    private readonly snapshots = new Map<string, ExecutionSnapshot>()
     private connected = false
     private idle = false
     private active = false
     private disconnect?: () => void
     private pendingCommands = 0
 
-    constructor (private readonly mvm: Pick<MVM, 'on' | 'isReady' | 'eval'>,
+    constructor (private readonly mvm: Pick<MVM, 'on' | 'isReady' | 'eval' | 'feval' | 'getMatlabRelease'>,
         private readonly enabled = async (refresh = false): Promise<boolean> =>
-            await ConfigurationManager.isExecutionCodeActionsEnabled(refresh)) {
+            await ConfigurationManager.isExecutionCodeActionsEnabled(refresh),
+        private readonly getSections: (document: TextDocument) => readonly Range[] | undefined = () => undefined) {
         mvm.on(IMVM.Events.stateChange, (state: MatlabMVMConnectionState) => {
             this.connected = state === MatlabMVMConnectionState.CONNECTED
             this.idle = false
             if (!this.connected) {
-                this.selections.clear()
+                this.snapshots.clear()
                 this.disconnect?.()
             }
         })
@@ -98,29 +118,42 @@ export default class RunSelectionProvider {
     }
 
     async action (params: CodeActionParams, getDocument: (uri: string) => TextDocument | undefined): Promise<CodeAction | undefined> {
-        const range = readRange(params.range)
-        if (range === undefined || samePosition(range.start, range.end) ||
-            (params.context.only !== undefined && !params.context.only.some(kind => kind === CodeActionKind.Empty || RUN_SELECTION_KIND === kind || RUN_SELECTION_KIND.startsWith(kind + '.'))) ||
-            !await this.enabled()) return
+        const requestRange = readRange(params.range)
+        if (requestRange === undefined) return
+        // For a non-empty selection LSP does not identify the active endpoint.
+        const command = samePosition(requestRange.start, requestRange.end) ? RUN_SECTION : RUN_SELECTION
+        const { title, kind } = actions[command]
+        if ((params.context.only !== undefined && !params.context.only.some(only => only === CodeActionKind.Empty ||
+            kind === only || kind.startsWith(only + '.'))) || !await this.enabled()) return
         const document = getDocument(params.textDocument.uri)
         if (document?.languageId !== 'matlab') return
-        const text = selectionText(document, range)
-        if (text === undefined) return
+
+        let range: Range | undefined = requestRange
+        let text: string | undefined
+        let sectionRanges: readonly Range[] | undefined
+        if (command === RUN_SECTION) {
+            if (requestRange.start.line >= document.lineCount ||
+                !samePosition(document.positionAt(document.offsetAt(requestRange.start)), requestRange.start)) return
+            sectionRanges = this.getSections(document)
+            if (sectionRanges === undefined) return
+            text = document.getText()
+            range = sectionAtLine(text, sectionRanges, requestRange.start.line)
+        } else {
+            text = selectionText(document, requestRange)
+        }
+        if (range === undefined || text === undefined) return
+
         const snapshot = { uri: document.uri, version: document.version, range, id: randomUUID() }
-        if (this.selections.size >= 256) {
-            const oldest = this.selections.keys().next()
-            if (oldest.done !== true) this.selections.delete(oldest.value)
+        if (this.snapshots.size >= 256) {
+            const oldest = this.snapshots.keys().next()
+            if (oldest.done !== true) this.snapshots.delete(oldest.value)
         }
-        this.selections.set(snapshot.id, { ...snapshot, document, text })
-        return {
-            title: 'MATLAB: Run Selection',
-            kind: RUN_SELECTION_KIND,
-            command: { title: 'MATLAB: Run Selection', command: RUN_SELECTION, arguments: [snapshot] }
-        }
+        this.snapshots.set(snapshot.id, { ...snapshot, command, document, text, sectionRanges })
+        return { title, kind, command: { title, command, arguments: [snapshot] } }
     }
 
     async execute (args: unknown[] | undefined, getDocument: (uri: string) => TextDocument | undefined,
-        cancelled: () => boolean): Promise<{ status: 'completed' }> {
+        cancelled: () => boolean, command: ExecutionCommand = RUN_SELECTION): Promise<{ status: 'completed' }> {
         if (!await this.enabled(true)) refused('MATLAB execution Code Actions are disabled.')
         if (cancelled()) throw new ResponseError(LSPErrorCodes.RequestCancelled, 'Execution was cancelled before submission.')
         if (!Array.isArray(args) || args.length !== 1) invalid()
@@ -130,28 +163,46 @@ export default class RunSelectionProvider {
         const range = readRange(rawRange)
         if (typeof uri !== 'string' || typeof version !== 'number' || !Number.isSafeInteger(version) ||
             range === undefined || typeof id !== 'string') invalid()
-        const saved = this.selections.get(id)
+        const saved = this.snapshots.get(id)
         const doc = getDocument(uri)
         if (saved === undefined || doc !== saved.document || doc.languageId !== 'matlab' ||
             doc.version !== version || saved.version !== version || saved.uri !== uri ||
-            !samePosition(saved.range.start, range.start) || !samePosition(saved.range.end, range.end) ||
-            selectionText(doc, range) !== saved.text) invalid()
-        if (!this.connected || !this.mvm.isReady()) refused('Connect MATLAB before running a selection.')
+            saved.command !== command || !sameRange(saved.range, range)) invalid()
+        if (command === RUN_SELECTION && selectionText(doc, range) !== saved.text) invalid()
+        if (command === RUN_SECTION) {
+            const current = this.getSections(doc)
+            const original = saved.sectionRanges
+            if (doc.getText() !== saved.text || current === undefined || original === undefined ||
+                current.length !== original.length || !current.every((section, index) => sameRange(section, original[index]))) invalid()
+        }
+        if (!this.connected || !this.mvm.isReady()) refused('Connect MATLAB before running code.')
         if (this.active || this.pendingCommands > 0 || !this.idle) refused('Wait until MATLAB reports an idle command prompt.')
 
-        this.selections.delete(id)
+        let run = async (): Promise<void> => { await this.mvm.eval(saved.text, true) }
+        if (command === RUN_SECTION && saved.sectionRanges !== undefined) {
+            const matlabArgs = sectionArguments(doc, range, saved.sectionRanges, this.mvm.getMatlabRelease())
+            if (matlabArgs === undefined) refused('MATLAB release is unavailable or unsupported for Run Section.')
+            run = async () => {
+                const result: unknown = await this.mvm.feval('matlab.internal.editor.evaluateCode', 0, matlabArgs, true, ['Debugging' as Capability])
+                if (typeof result === 'object' && result !== null && 'error' in result) {
+                    refused('MATLAB returned an error while evaluating the section. See the MATLAB output for details.')
+                }
+            }
+        }
+
+        this.snapshots.delete(id)
         this.active = true
         this.idle = false
         const disconnected = new Promise<'disconnected'>(resolve => {
             this.disconnect = () => resolve('disconnected')
         })
         try {
-            const finished = await Promise.race([this.mvm.eval(saved.text, true).then(() => 'completed' as const), disconnected])
-            if (finished === 'disconnected' || !this.connected) refused('MATLAB disconnected during execution. The selection may have run.')
+            const finished = await Promise.race([run().then(() => 'completed' as const), disconnected])
+            if (finished === 'disconnected' || !this.connected) refused('MATLAB disconnected during execution. The code may have run.')
             return { status: 'completed' }
         } catch (error) {
             if (error instanceof ResponseError) throw error
-            refused('MATLAB execution completion could not be confirmed. The selection may have run.')
+            refused('MATLAB execution completion could not be confirmed. The code may have run.')
         } finally {
             this.disconnect = undefined
             this.active = false

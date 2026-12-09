@@ -1,5 +1,6 @@
 // Copyright 2022 - 2025 The MathWorks, Inc.
 
+import { Range } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import { URI } from 'vscode-uri'
 import MatlabLifecycleManager from '../lifecycle/MatlabLifecycleManager'
@@ -18,6 +19,7 @@ interface WorkspaceFileIndexedResponse {
 }
 
 export default class Indexer {
+    private readonly documentSections = new WeakMap<TextDocument, { version: number, code: string, ranges: Range[] }>()
     private readonly INDEX_FOLDERS_RESPONSE_CHANNEL = '/matlabls/indexFolders/response'
 
     constructor (
@@ -37,7 +39,9 @@ export default class Indexer {
             return
         }
 
-        const codeInfo = await this.getCodeInfo(textDocument.getText(), textDocument.uri)
+        const version = textDocument.version
+        const code = textDocument.getText()
+        const codeInfo = await this.getCodeInfo(code, textDocument.uri)
 
         if (codeInfo === null) {
             return
@@ -46,21 +50,25 @@ export default class Indexer {
         const existingAssociatedClassInfo: MatlabClassInfo | undefined =
             this.fileInfoIndex.codeInfoCache.get(textDocument.uri)?.associatedClassInfo
 
-        // if this file has previously contributed its info
-        // to parsed class info
-        if (existingAssociatedClassInfo) {
-            existingAssociatedClassInfo.clear()
+        existingAssociatedClassInfo?.clear()
+        const parsedCodeInfo = this.fileInfoIndex.parseAndStoreCodeInfo(textDocument.uri, codeInfo)
 
-            const parsedCodeInfo = this.fileInfoIndex.parseAndStoreCodeInfo(textDocument.uri, codeInfo)
-
-            // Queue indexing for other files in @ class directory
-            const classDefFolder = parsedCodeInfo.classDefFolder
-            if (classDefFolder) {
-                this.indexFolders([classDefFolder])
-            }
-        } else {
-            this.fileInfoIndex.parseAndStoreCodeInfo(textDocument.uri, codeInfo)
+        // Queue indexing for other files in the class directory after replacing class data.
+        if (existingAssociatedClassInfo !== undefined && parsedCodeInfo.classDefFolder != null &&
+            parsedCodeInfo.classDefFolder !== '') {
+            void this.indexFolders([parsedCodeInfo.classDefFolder])
         }
+        if (textDocument.version === version && textDocument.getText() === code) {
+            const ranges = parsedCodeInfo.sections.map(section => section.range)
+                .sort((left, right) => left.start.line - right.start.line)
+            this.documentSections.set(textDocument, { version, code, ranges })
+        }
+    }
+
+    /** Return section ranges only when produced for this open document version. */
+    getDocumentSections (document: TextDocument): readonly Range[] | undefined {
+        const entry = this.documentSections.get(document)
+        return entry?.version === document.version && entry.code === document.getText() ? entry.ranges : undefined
     }
 
     /**

@@ -14,7 +14,7 @@ import CompletionSupportProvider from './providers/completion/CompletionSupportP
 import FormatSupportProvider from './providers/formatting/FormatSupportProvider'
 import LintingSupportProvider from './providers/linting/LintingSupportProvider'
 import ExecuteCommandProvider, { MatlabLSCommands } from './providers/lspCommands/ExecuteCommandProvider'
-import RunSelectionProvider from './providers/lspCommands/RunSelectionProvider'
+import ExecutionCodeActionProvider from './providers/lspCommands/ExecutionCodeActionProvider'
 import NavigationSupportProvider from './providers/navigation/NavigationSupportProvider'
 import LifecycleNotificationHelper from './lifecycle/LifecycleNotificationHelper'
 import MVM, { IMVM, MatlabMVMConnectionState } from './mvm/impl/MVM'
@@ -65,9 +65,6 @@ export async function startServer (): Promise<void> {
     const matlabLifecycleManager = new MatlabLifecycleManager()
 
     const mvm = new MVM(matlabLifecycleManager, Logger);
-    const selections = new RunSelectionProvider(mvm)
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    const mvmServer = new MVMServer(mvm, NotificationService, (run, isUserEval) => selections.trackCommand(run, isUserEval));
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     const matlabDebugAdaptor = new MatlabDebugAdaptorServer(mvm, new DebugServices(mvm));
 
@@ -76,6 +73,9 @@ export async function startServer (): Promise<void> {
     const indexer = new Indexer(matlabLifecycleManager, mvm, fileInfoIndex)
     const workspaceIndexer = new WorkspaceIndexer(indexer)
     const documentIndexer = new DocumentIndexer(indexer, fileInfoIndex)
+    const execution = new ExecutionCodeActionProvider(mvm, undefined, document => indexer.getDocumentSections(document))
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    const mvmServer = new MVMServer(mvm, NotificationService, (run, isUserEval) => execution.trackCommand(run, isUserEval))
 
     // Keep graphics prewarming out of registered sessions, including ones created on demand.
     void new GraphicsPrewarmService(mvm, ConfigurationManager, () => !matlabLifecycleManager.isRegisteredLocalSession())
@@ -86,7 +86,7 @@ export async function startServer (): Promise<void> {
     const formatSupportProvider = new FormatSupportProvider(matlabLifecycleManager, mvm)
     const foldingSupportProvider = new FoldingSupportProvider(matlabLifecycleManager, mvm)
     const lintingSupportProvider = new LintingSupportProvider(matlabLifecycleManager, mvm)
-    const executeCommandProvider = new ExecuteCommandProvider(lintingSupportProvider, selections)
+    const executeCommandProvider = new ExecuteCommandProvider(lintingSupportProvider, execution)
     const completionSupportProvider = new CompletionSupportProvider(matlabLifecycleManager, mvm)
     const navigationSupportProvider = new NavigationSupportProvider(matlabLifecycleManager, fileInfoIndex, indexer, documentIndexer, pathResolver)
     const renameSymbolProvider = new RenameSymbolProvider(matlabLifecycleManager, documentIndexer, fileInfoIndex)
@@ -380,7 +380,7 @@ export async function startServer (): Promise<void> {
     /** --------------------  LINTING SUPPORT   -------------------- **/
     connection.onCodeAction(async params => {
         const lintActions = await lintingSupportProvider.handleCodeActionRequest(params)
-        const action = await selections.action(params, uri => documentManager.get(uri))
+        const action = await execution.action(params, uri => documentManager.get(uri))
         return action === undefined ? lintActions : [...(lintActions ?? []), action]
     })
 

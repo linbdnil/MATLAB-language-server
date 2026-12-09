@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { CodeActionParams } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
-import RunSelectionProvider, { RUN_SELECTION_KIND } from '../../../src/providers/lspCommands/RunSelectionProvider'
+import ExecutionCodeActionProvider, { RUN_SELECTION_KIND } from '../../../src/providers/lspCommands/ExecutionCodeActionProvider'
 
 function setup () {
     const mvm = new EventEmitter()
@@ -11,8 +11,10 @@ function setup () {
     let enabled = true
     let ready = true
     let pending = Promise.resolve()
-    const provider = new RunSelectionProvider(Object.assign(mvm, {
+    const provider = new ExecutionCodeActionProvider(Object.assign(mvm, {
         isReady: () => ready,
+        feval: async () => undefined,
+        getMatlabRelease: () => null,
         eval: async (text: string, user: boolean) => { commands.push([text, user]); await pending }
     }), async () => enabled)
     const p = (line: number, character: number) => ({ line, character })

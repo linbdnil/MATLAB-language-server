@@ -3,7 +3,7 @@
 import { CancellationToken, ExecuteCommandParams, Range, TextDocuments } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import LintingSupportProvider from '../linting/LintingSupportProvider'
-import RunSelectionProvider, { RUN_SELECTION } from './RunSelectionProvider'
+import ExecutionCodeActionProvider, { RUN_SECTION, RUN_SELECTION } from './ExecutionCodeActionProvider'
 
 interface LintSuppressionArgs {
     id: string
@@ -13,6 +13,7 @@ interface LintSuppressionArgs {
 
 export const MatlabLSCommands = {
     RUN_SELECTION,
+    RUN_SECTION,
     MLINT_SUPPRESS_ON_LINE: 'matlabls.lint.suppress.line',
     MLINT_SUPPRESS_IN_FILE: 'matlabls.lint.suppress.file'
 }
@@ -21,7 +22,7 @@ export const MatlabLSCommands = {
  * Handles requests to execute commands
  */
 class ExecuteCommandProvider {
-    constructor (private readonly lintingSupportProvider: LintingSupportProvider, private readonly selections: RunSelectionProvider) {}
+    constructor (private readonly lintingSupportProvider: LintingSupportProvider, private readonly execution: ExecutionCodeActionProvider) {}
 
     /**
      * Handles command execution requests.
@@ -33,7 +34,8 @@ class ExecuteCommandProvider {
     async handleExecuteCommand (params: ExecuteCommandParams, documentManager: TextDocuments<TextDocument>, token: CancellationToken): Promise<{ status: 'completed' } | undefined> {
         switch (params.command) {
             case RUN_SELECTION:
-                return await this.selections.execute(params.arguments, uri => documentManager.get(uri), () => token.isCancellationRequested)
+            case RUN_SECTION:
+                return await this.execution.execute(params.arguments, uri => documentManager.get(uri), () => token.isCancellationRequested, params.command)
             case MatlabLSCommands.MLINT_SUPPRESS_ON_LINE:
             case MatlabLSCommands.MLINT_SUPPRESS_IN_FILE:
                 void this.handleLintingSuppression(params, documentManager)
