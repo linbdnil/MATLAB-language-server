@@ -1,8 +1,9 @@
 // Copyright 2022 - 2024 The MathWorks, Inc.
 
-import { ExecuteCommandParams, Range, TextDocuments } from 'vscode-languageserver'
+import { CancellationToken, ExecuteCommandParams, Range, TextDocuments } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import LintingSupportProvider from '../linting/LintingSupportProvider'
+import RunSelectionProvider, { RUN_SELECTION } from './RunSelectionProvider'
 
 interface LintSuppressionArgs {
     id: string
@@ -11,6 +12,7 @@ interface LintSuppressionArgs {
 }
 
 export const MatlabLSCommands = {
+    RUN_SELECTION,
     MLINT_SUPPRESS_ON_LINE: 'matlabls.lint.suppress.line',
     MLINT_SUPPRESS_IN_FILE: 'matlabls.lint.suppress.file'
 }
@@ -19,17 +21,19 @@ export const MatlabLSCommands = {
  * Handles requests to execute commands
  */
 class ExecuteCommandProvider {
-    constructor (private readonly lintingSupportProvider: LintingSupportProvider) {}
+    constructor (private readonly lintingSupportProvider: LintingSupportProvider, private readonly selections: RunSelectionProvider) {}
 
     /**
      * Handles command execution requests.
      *
      * @param params Parameters from the onExecuteCommand request
      * @param documentManager The text document manager
-     * @param connection The language server connection
+     * @param token The request cancellation token
      */
-    async handleExecuteCommand (params: ExecuteCommandParams, documentManager: TextDocuments<TextDocument>): Promise<void> {
+    async handleExecuteCommand (params: ExecuteCommandParams, documentManager: TextDocuments<TextDocument>, token: CancellationToken): Promise<{ status: 'completed' } | undefined> {
         switch (params.command) {
+            case RUN_SELECTION:
+                return await this.selections.execute(params.arguments, uri => documentManager.get(uri), () => token.isCancellationRequested)
             case MatlabLSCommands.MLINT_SUPPRESS_ON_LINE:
             case MatlabLSCommands.MLINT_SUPPRESS_IN_FILE:
                 void this.handleLintingSuppression(params, documentManager)

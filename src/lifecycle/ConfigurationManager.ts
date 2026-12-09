@@ -48,6 +48,7 @@ export interface Settings {
     signIn: boolean
     prewarmGraphics: boolean
     defaultEditor: boolean
+    enableExecutionCodeActions: boolean
     [otherKey: string]: any // Other settings not explicitly used by the language server
 }
 
@@ -59,7 +60,8 @@ const DEFAULT_SETTINGS: Settings = {
     maxFileSizeForAnalysis: 0,
     signIn: false,
     prewarmGraphics: true,
-    defaultEditor: true
+    defaultEditor: true,
+    enableExecutionCodeActions: false
 }
 
 export class ConfigurationManager {
@@ -87,7 +89,8 @@ export class ConfigurationManager {
             maxFileSizeForAnalysis: DEFAULT_SETTINGS.maxFileSizeForAnalysis,
             signIn: DEFAULT_SETTINGS.signIn,
             prewarmGraphics: DEFAULT_SETTINGS.prewarmGraphics,
-            defaultEditor: DEFAULT_SETTINGS.defaultEditor
+            defaultEditor: DEFAULT_SETTINGS.defaultEditor,
+            enableExecutionCodeActions: false
         }
 
         this.additionalArguments = {
@@ -149,6 +152,16 @@ export class ConfigurationManager {
         return this.settings
     }
 
+    /** Re-read the opt-in before dispatching an execution command. */
+    async isExecutionCodeActionsEnabled (refresh: boolean): Promise<boolean> {
+        if (refresh && this.hasConfigurationCapability) {
+            const configuration: unknown = await ClientConnection.getConnection().workspace.getConfiguration('MATLAB')
+            return typeof configuration === 'object' && configuration !== null &&
+                (configuration as Record<string, unknown>).enableExecutionCodeActions === true
+        }
+        return (await this.getConfiguration()).enableExecutionCodeActions
+    }
+
     /** Reads the current launch policy only when creating a session. */
     async getSessionLaunchSettings (): Promise<Settings['session']> {
         if (!this.hasConfigurationCapability) return this.settings.session
@@ -163,7 +176,7 @@ export class ConfigurationManager {
     private async fetchConfiguration (): Promise<void> {
         const connection = ClientConnection.getConnection()
         const configuration = await connection.workspace.getConfiguration('MATLAB') as Settings
-        Object.assign(this.settings, configuration)
+        Object.assign(this.settings, configuration, { enableExecutionCodeActions: configuration?.enableExecutionCodeActions === true })
         this.hasFetchedInitialConfiguration = true
     }
 
@@ -192,7 +205,10 @@ export class ConfigurationManager {
         if (this.hasConfigurationCapability) {
             await this.fetchConfiguration()
         } else {
-            this.settings = params.settings?.MATLAB ?? this.settings
+            const configuration = params.settings?.MATLAB as Settings | undefined
+            if (configuration != null) {
+                this.settings = { ...configuration, enableExecutionCodeActions: configuration.enableExecutionCodeActions === true }
+            }
         }
 
         if (shouldCompare) {

@@ -12,7 +12,8 @@ export default class MVMServer {
     private readonly _mvm: MVM;
     private readonly _notificationService: typeof NotificationService;
 
-    constructor (mvm: MVM, notificationService: typeof NotificationService) {
+    constructor (mvm: MVM, notificationService: typeof NotificationService,
+        private readonly trackCommand: <T>(run: () => Promise<T>, isUserEval: boolean) => Promise<T> = async run => await run()) {
         this._mvm = mvm;
         this._notificationService = notificationService;
 
@@ -49,7 +50,8 @@ export default class MVMServer {
 
         const ipcId = sessionTracingEnabled ? safeRequestId(requestId) : undefined
         if (sessionTracingEnabled) trace('ls.eval.request', { ipcId })
-        const pending = withIpcRequest(requestId, () => this._mvm.eval(data.command, data.isUserEval, data.capabilitiesToRemove))
+        const run = (): Promise<void> => withIpcRequest(requestId, () => this._mvm.eval(data.command, data.isUserEval, data.capabilitiesToRemove))
+        const pending = this.trackCommand(run, data.isUserEval === true)
         void pending.then(() => {
             if (sessionTracingEnabled) trace('ls.eval.reply', { ipcId, settled: 'resolved' })
             this._notificationService.sendNotification(Notification.MVMEvalComplete, {
@@ -74,8 +76,9 @@ export default class MVMServer {
         }
         const ipcId = sessionTracingEnabled ? safeRequestId(requestId) : undefined
         if (sessionTracingEnabled) trace('ls.feval.request', { ipcId })
-        const pending = withIpcRequest(requestId, () =>
+        const run = (): Promise<unknown> => withIpcRequest(requestId, () =>
             this._mvm.feval(data.functionName, data.nargout, data.args, data.isUserEval, data.capabilitiesToRemove))
+        const pending = this.trackCommand(run, data.isUserEval === true)
         void pending.then((result: unknown) => {
             if (sessionTracingEnabled) trace('ls.feval.reply', { ipcId, settled: 'resolved' })
             this._notificationService.sendNotification(Notification.MVMFevalComplete, {

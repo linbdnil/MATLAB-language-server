@@ -14,6 +14,7 @@ import CompletionSupportProvider from './providers/completion/CompletionSupportP
 import FormatSupportProvider from './providers/formatting/FormatSupportProvider'
 import LintingSupportProvider from './providers/linting/LintingSupportProvider'
 import ExecuteCommandProvider, { MatlabLSCommands } from './providers/lspCommands/ExecuteCommandProvider'
+import RunSelectionProvider from './providers/lspCommands/RunSelectionProvider'
 import NavigationSupportProvider from './providers/navigation/NavigationSupportProvider'
 import LifecycleNotificationHelper from './lifecycle/LifecycleNotificationHelper'
 import MVM, { IMVM, MatlabMVMConnectionState } from './mvm/impl/MVM'
@@ -64,8 +65,9 @@ export async function startServer (): Promise<void> {
     const matlabLifecycleManager = new MatlabLifecycleManager()
 
     const mvm = new MVM(matlabLifecycleManager, Logger);
+    const selections = new RunSelectionProvider(mvm)
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    const mvmServer = new MVMServer(mvm, NotificationService);
+    const mvmServer = new MVMServer(mvm, NotificationService, (run, isUserEval) => selections.trackCommand(run, isUserEval));
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     const matlabDebugAdaptor = new MatlabDebugAdaptorServer(mvm, new DebugServices(mvm));
 
@@ -84,7 +86,7 @@ export async function startServer (): Promise<void> {
     const formatSupportProvider = new FormatSupportProvider(matlabLifecycleManager, mvm)
     const foldingSupportProvider = new FoldingSupportProvider(matlabLifecycleManager, mvm)
     const lintingSupportProvider = new LintingSupportProvider(matlabLifecycleManager, mvm)
-    const executeCommandProvider = new ExecuteCommandProvider(lintingSupportProvider)
+    const executeCommandProvider = new ExecuteCommandProvider(lintingSupportProvider, selections)
     const completionSupportProvider = new CompletionSupportProvider(matlabLifecycleManager, mvm)
     const navigationSupportProvider = new NavigationSupportProvider(matlabLifecycleManager, fileInfoIndex, indexer, documentIndexer, pathResolver)
     const renameSymbolProvider = new RenameSymbolProvider(matlabLifecycleManager, documentIndexer, fileInfoIndex)
@@ -344,9 +346,7 @@ export async function startServer (): Promise<void> {
     })
 
     // Handle execute command requests
-    connection.onExecuteCommand(params => {
-        void executeCommandProvider.handleExecuteCommand(params, documentManager)
-    })
+    connection.onExecuteCommand(async (params, token) => await executeCommandProvider.handleExecuteCommand(params, documentManager, token))
 
     /** -------------------- COMPLETION SUPPORT -------------------- **/
     connection.onCompletion(async params => {
@@ -378,9 +378,10 @@ export async function startServer (): Promise<void> {
     })
 
     /** --------------------  LINTING SUPPORT   -------------------- **/
-    connection.onCodeAction(params => {
-        // Retrieve a list of possible code actions to be displayed by the IDE
-        return lintingSupportProvider.handleCodeActionRequest(params)
+    connection.onCodeAction(async params => {
+        const lintActions = await lintingSupportProvider.handleCodeActionRequest(params)
+        const action = await selections.action(params, uri => documentManager.get(uri))
+        return action === undefined ? lintActions : [...(lintActions ?? []), action]
     })
 
     /** --------------------  NAVIGATION SUPPORT   -------------------- **/
