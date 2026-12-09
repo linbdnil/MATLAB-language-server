@@ -268,6 +268,36 @@ describe('Standard MATLAB explicit interrupt', () => {
         assert.equal(h.phases.at(-1), 'end: Response settled')
     })
 
+
+    it('merges a detail-free Run reply into its interrupt acknowledgment only', async () => {
+        for (const command of [RUN_SELECTION, RUN_SECTION]) {
+            const h = setup()
+            const ticket = await h.action(command === RUN_SECTION)
+            const run = h.command(ticket, command)
+            await delay(0)
+            assert.equal((await h.interrupt(await h.interruptAction())).status, 'interruptRequested')
+            h.reply.resolve({ error: {} })
+            assert.equal((await run)?.status, command === RUN_SECTION ? 'mvmError' : 'completed')
+            assert.deepEqual(h.messages.map(entry => entry.type), [MessageType.Info])
+            assert.equal(h.phases.at(-1), 'end: Response settled')
+            h.ready()
+            h.replaceReply().resolve({ error: {} })
+            await h.command(ticket, command)
+            assert.deepEqual(h.messages.map(entry => entry.type), [MessageType.Info, MessageType.Error])
+        }
+    })
+
+    it('still reports identifiable MATLAB errors after an explicit interrupt', async () => {
+        const h = setup()
+        const run = h.command(await h.action())
+        await delay(0)
+        await h.interrupt(await h.interruptAction())
+        h.reply.resolve({ error: { id: 'D2:UserError' } })
+        await run
+        assert.deepEqual(h.messages.map(entry => entry.type), [MessageType.Info, MessageType.Error])
+        assert.match(h.messages[1].message, /D2:UserError/)
+    })
+
     it('rejects cached actions after idle, natural settlement, a new run and reconnect', async () => {
         const h = setup()
         const ticket = await h.action()

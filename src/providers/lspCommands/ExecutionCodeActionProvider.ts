@@ -98,6 +98,7 @@ interface ActiveExecution {
     connectionGeneration: number
     submitted: boolean
     interruptible: boolean
+    interruptRequested: boolean
     progress?: ExecutionProgress
     disconnect: () => void
 }
@@ -108,8 +109,10 @@ function responseError (response: unknown): { message: string, structured: boole
     if (error === undefined || error === null) return
     if (typeof error === 'object') {
         const { id, msg } = error as { id?: unknown, msg?: unknown }
-        if (typeof id === 'string' && id !== '' && typeof msg === 'string' && msg !== '') return { message: id + ': ' + msg, structured: true }
+        const parts = [id, msg].filter((value): value is string => typeof value === 'string' && value.trim() !== '')
+        if (parts.length > 0) return { message: parts.join(': '), structured: true }
     }
+    if (typeof error === 'string' && error.trim() !== '') return { message: error, structured: true }
     return { message: 'MATLAB returned an error response without details.', structured: false }
 }
 
@@ -205,6 +208,7 @@ export default class ExecutionCodeActionProvider {
         }
         execution.interruptible = false
         this.mvm.interrupt()
+        execution.interruptRequested = true
         this.feedback?.notify(MessageType.Info, 'MATLAB session interrupt requested. MATLAB has not confirmed that execution stopped.')
         return { status: 'interruptRequested' }
     }
@@ -254,7 +258,7 @@ export default class ExecutionCodeActionProvider {
         try {
             return await this.executeEnabled(args, getDocument, cancelled, command)
         } catch (error) {
-            if (error instanceof ExecutionFailure) {
+            if (error instanceof ExecutionFailure && error.notifyUser) {
                 this.feedback?.notify(error.status === 'mvmError' ? MessageType.Error : MessageType.Warning, error.message)
             }
             throw error
@@ -305,6 +309,7 @@ export default class ExecutionCodeActionProvider {
             connectionGeneration: this.connectionGeneration,
             submitted: false,
             interruptible: false,
+            interruptRequested: false,
             disconnect: () => {
                 disconnected = true
                 signalDisconnect()
@@ -352,12 +357,16 @@ export default class ExecutionCodeActionProvider {
             }
             ending = 'Response settled'
             const details = responseError(finished.value)
+            const mergeWithInterrupt = execution.interruptRequested && details?.structured === false
             if (nativeSection && typeof finished.value === 'object' && finished.value !== null && 'error' in finished.value) {
+                if (mergeWithInterrupt) {
+                    throw new ExecutionFailure('mvmError', 'MATLAB returned an error without details after an interrupt was requested.', false)
+                }
                 throw new ExecutionFailure('mvmError',
                     'MATLAB returned an error while evaluating the section. MVM request error: ' +
                     (details?.message ?? 'No error details were returned.'))
             }
-            if (details !== undefined) {
+            if (details !== undefined && !mergeWithInterrupt) {
                 const label = details.structured ? 'MATLAB reported an execution error: ' : 'MVM request error: '
                 this.feedback?.notify(MessageType.Error, label + details.message)
             }
