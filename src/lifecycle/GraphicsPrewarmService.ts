@@ -11,7 +11,11 @@ import { ConfigurationManager } from './ConfigurationManager';
 export default class GraphicsPrewarmService {
     hasPrewarmed = false
 
-    constructor (private readonly mvm: MVM, private readonly configurationManager: ConfigurationManager) {
+    constructor (
+        private readonly mvm: MVM,
+        private readonly configurationManager: ConfigurationManager,
+        private readonly shouldPrewarm: () => boolean = () => true
+    ) {
         // Listen to MATLAB state changes to trigger prewarm when ready
         this.mvm.on(IMVM.Events.stateChange, state => this.handleMvmStateChange(state))
 
@@ -71,6 +75,8 @@ export default class GraphicsPrewarmService {
      * For MATLAB releases earlier than R2025a, this is a no-op.
      */
     private prewarmGraphics (): void {
+        if (!this.shouldPrewarm()) return
+
         const matlabRelease = this.mvm.getMatlabRelease()
         if (matlabRelease == null || matlabRelease === '') {
             // Not currently connected to MATLAB or unable

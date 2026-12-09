@@ -49,7 +49,7 @@ export enum ConnectionState {
  *
  * @returns The MATLAB session
  */
-export async function launchNewMatlab (matlabLifecycleManager: MatlabLifecycleManager): Promise<MatlabSession> {
+export async function launchNewMatlab (matlabLifecycleManager: MatlabLifecycleManager, launchDesktop: boolean): Promise<MatlabSession> {
     LifecycleNotificationHelper.didMatlabLaunchFail = false
     LifecycleNotificationHelper.notifyConnectionStatusChange(ConnectionState.CONNECTING)
 
@@ -74,18 +74,18 @@ export async function launchNewMatlab (matlabLifecycleManager: MatlabLifecycleMa
                 matlabLifecycleManager.eventEmitter.once('StartLicensedMatlab', async () => {
                 // Gather the environment variables specific to licensing and pass it on for MATLAB launch.
                     environmentVariables = await licensing.setupEnvironmentVariables()
-                    resolve(await startMatlabSession(environmentVariables))
+                    resolve(await startMatlabSession(environmentVariables, launchDesktop))
                 })
             })
         } else {
             // Found cached licensing, so just marshal environment variables and pass it on for MATLAB launch.
             NotificationService.sendNotification(Notification.LicensingData, licensing.getMinimalLicensingInfo())
             environmentVariables = await licensing.setupEnvironmentVariables()
-            return await startMatlabSession(environmentVariables)
+            return await startMatlabSession(environmentVariables, launchDesktop)
         }
     } else {
         // Licensing workflows are not enabled, so start MATLAB as before.
-        return await startMatlabSession(environmentVariables)
+        return await startMatlabSession(environmentVariables, launchDesktop)
     }
 }
 
@@ -96,7 +96,7 @@ export async function launchNewMatlab (matlabLifecycleManager: MatlabLifecycleMa
  * @returns A promise that resolves to a MatlabSession object when MATLAB is successfully started and connected.
  * @throws Will reject the promise if there is an error in launching MATLAB or establishing the connection.
  */
-async function startMatlabSession (environmentVariables: NodeJS.ProcessEnv): Promise<MatlabSession> {
+async function startMatlabSession (environmentVariables: NodeJS.ProcessEnv, launchDesktop: boolean): Promise<MatlabSession> {
     // eslint-disable-next-line no-async-promise-executor
     return await new Promise<MatlabSession>(async (resolve, reject) => {
         // Setup file watch for MATLAB starting
@@ -154,8 +154,9 @@ async function startMatlabSession (environmentVariables: NodeJS.ProcessEnv): Pro
 
         // Launch MATLAB process
         Logger.log('Launching MATLAB...')
-        const { command, args } = await getMatlabLaunchCommand(outFile, launchDirectory)
-        trace('ls.session', { owner: 'managed', desktop: managedDesktopEnabled(), initializer: 'initmatlabls', ...getLocalDiagnosticOptions(false) })
+        const showDesktop = launchDesktop || managedDesktopEnabled()
+        const { command, args } = await getMatlabLaunchCommand(outFile, launchDirectory, showDesktop)
+        trace('ls.session', { owner: 'managed', desktop: showDesktop, initializer: 'initmatlabls', ...getLocalDiagnosticOptions(false) })
         const envVars: NodeJS.ProcessEnv = {
             ...environmentVariables, // Environment variables that we want to to pass to MATLAB
             ...getProxyEnvironmentVariables() // Proxy specific environment variables.
@@ -219,7 +220,7 @@ async function startMatlabSession (environmentVariables: NodeJS.ProcessEnv): Pro
 export async function connectToMatlab (url: string, certificatePath = '', apiKeyPath = '', release = ''): Promise<MatlabSession> {
     LifecycleNotificationHelper.notifyConnectionStatusChange(ConnectionState.CONNECTING)
 
-    const matlabSession = new ExternalMatlabSession()
+    const matlabSession = new ExternalMatlabSession(Boolean(certificatePath))
 
     try {
         if (!url || Boolean(certificatePath) !== Boolean(apiKeyPath)) {
@@ -242,7 +243,7 @@ export async function connectToMatlab (url: string, certificatePath = '', apiKey
                 throw new Error('The MATLAB session credentials are incomplete')
             }
             const options = getLocalDiagnosticOptions(true)
-            trace('ls.session', { owner: 'external', desktop: true, entry: 'RegisterMATLABSession', ...options })
+            trace('ls.session', { owner: 'external', entry: 'RegisterMATLABSession', ...options })
             const connection = createLocalMatlabConnection(apiKey, { endpoint: endpoint.href, ...options })
             matlabSession.initialize(connection, release)
             await matlabSession.startConnection({ port: Number(endpoint.port || 443), certFile: certificatePath })
@@ -262,6 +263,8 @@ export async function connectToMatlab (url: string, certificatePath = '', apiKey
  * Represents an active session with MATLAB
  */
 export default interface MatlabSession {
+    readonly isRegisteredLocal?: boolean
+
     /**
      * The ID of the current session. This is unique across all sessions
      * in the lifetime of the language server.
@@ -412,6 +415,10 @@ class ManagedMatlabSession extends AbstractMatlabSession {
  * Represents an existing MATLAB process. Its connection may be local or remote.
  */
 class ExternalMatlabSession extends AbstractMatlabSession {
+    constructor (readonly isRegisteredLocal: boolean) {
+        super()
+    }
+
     initialize (matlabConnection: MatlabConnection, release: string): void {
         this.matlabConnection = matlabConnection
         this.matlabRelease = release || undefined
@@ -477,7 +484,7 @@ async function readStartupInfo (file: string): Promise<MatlabStartupInfo> {
  * @param outFile The file in which MATLAB should output connection details
  * @returns The MATLAB launch command and arguments
  */
-async function getMatlabLaunchCommand (outFile: string, launchDirectory: string | null): Promise<{ command: string, args: string[] }> {
+async function getMatlabLaunchCommand (outFile: string, launchDirectory: string | null, showDesktop: boolean): Promise<{ command: string, args: string[] }> {
     const matlabroot = (await ConfigurationManager.getConfiguration()).installPath.trim()
 
     const command = (matlabroot === '') ? 'matlab' : await getMatlabExecutablePath(matlabroot)
@@ -489,7 +496,6 @@ async function getMatlabLaunchCommand (outFile: string, launchDirectory: string 
         '-nosplash', // Hide splash screen
         '-r', getMatlabStartupCommand(outFile) // Startup command
     ]
-    const showDesktop = managedDesktopEnabled()
     if (!showDesktop) args.push('-nodesktop')
 
     if (launchDirectory != null) {

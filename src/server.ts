@@ -5,7 +5,7 @@ import { InitializeParams, InitializeResult, TextDocuments, SemanticTokensReques
 import DocumentIndexer from './indexing/DocumentIndexer'
 import WorkspaceIndexer from './indexing/WorkspaceIndexer'
 import ClientCapabilitiesManager from './lifecycle/ClientCapabilitiesManager'
-import ConfigurationManager, { Argument, ConnectionTiming } from './lifecycle/ConfigurationManager'
+import ConfigurationManager, { ConnectionTiming } from './lifecycle/ConfigurationManager'
 import MatlabLifecycleManager from './lifecycle/MatlabLifecycleManager'
 import Logger from './logging/Logger'
 import { Actions, reportTelemetryAction } from './logging/TelemetryUtils'
@@ -75,10 +75,8 @@ export async function startServer (): Promise<void> {
     const workspaceIndexer = new WorkspaceIndexer(indexer)
     const documentIndexer = new DocumentIndexer(indexer, fileInfoIndex)
 
-    // Registered sessions already have a MATLAB Desktop running.
-    if (!ConfigurationManager.getArgument(Argument.MatlabCertificatePath)) {
-        void new GraphicsPrewarmService(mvm, ConfigurationManager)
-    }
+    // Keep graphics prewarming out of registered sessions, including ones created on demand.
+    void new GraphicsPrewarmService(mvm, ConfigurationManager, () => !matlabLifecycleManager.isRegisteredLocalSession())
 
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     const testingService = new TestingService(matlabLifecycleManager, mvm)
@@ -101,12 +99,6 @@ export async function startServer (): Promise<void> {
     const documentManager: TextDocuments<TextDocument> = new TextDocuments(TextDocument)
 
     let hasMatlabBeenRequested: boolean = false
-
-    matlabLifecycleManager.eventEmitter.on('connected', () => {
-        // Handle things after MATLAB® has launched
-
-        hasMatlabBeenRequested = false
-    })
 
     mvm.on(IMVM.Events.stateChange, (state: MatlabMVMConnectionState) => {
         if (state === MatlabMVMConnectionState.CONNECTED) {
@@ -258,6 +250,7 @@ export async function startServer (): Promise<void> {
 
     interface MatlabConnectionStatusParam {
         connectionAction: 'connect' | 'disconnect'
+        createNew?: boolean
     }
 
     // Set up connection notification listeners
@@ -266,7 +259,7 @@ export async function startServer (): Promise<void> {
         (data: MatlabConnectionStatusParam) => {
             switch (data.connectionAction) {
                 case 'connect':
-                    void matlabLifecycleManager.connectToMatlab().catch(reason => {
+                    void matlabLifecycleManager.connectToMatlab(data.createNew === true).catch(reason => {
                         // eslint-disable-next-line @typescript-eslint/restrict-template-expressions
                         Logger.error(`Connection request failed: ${reason}`)
                     })
@@ -285,9 +278,13 @@ export async function startServer (): Promise<void> {
                 return;
             }
             hasMatlabBeenRequested = true;
-            const matlabConnection = await matlabLifecycleManager.getMatlabConnection(true);
-            if (matlabConnection === null) {
-                LifecycleNotificationHelper.notifyMatlabRequirement()
+            try {
+                const matlabConnection = await matlabLifecycleManager.getMatlabConnection(true);
+                if (matlabConnection === null) {
+                    LifecycleNotificationHelper.notifyMatlabRequirement()
+                }
+            } finally {
+                hasMatlabBeenRequested = false;
             }
         }
     )

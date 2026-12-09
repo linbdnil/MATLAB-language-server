@@ -1,16 +1,27 @@
 // Copyright 2022 - 2024 The MathWorks, Inc.
 
 import { EventEmitter } from 'events'
+import { MessageType, ShowMessageNotification } from 'vscode-languageserver'
 
+import ClientConnection from '../ClientConnection'
 import ConfigurationManager, { Argument, ConnectionTiming } from './ConfigurationManager'
+import LifecycleNotificationHelper from './LifecycleNotificationHelper'
 import { MatlabConnection } from './MatlabCommunicationManager'
-import MatlabSession, { launchNewMatlab, connectToMatlab } from './MatlabSession'
+import MatlabSession, { ConnectionState, launchNewMatlab, connectToMatlab } from './MatlabSession'
+
+interface RegisteredMatlabConnection {
+    url: string
+    certificatePath: string
+    apiKeyPath: string
+    release: string
+}
 
 export default class MatlabLifecycleManager {
     eventEmitter = new EventEmitter()
 
     private matlabSession: MatlabSession | null = null
     private connectionPromise: Promise<MatlabSession> | null = null
+    private ignoreStartupTarget = false
 
     /**
      * Gets the current connection to MATLAB.
@@ -60,34 +71,75 @@ export default class MatlabLifecycleManager {
      *
      * @returns The active MATLAB session
      */
-    async connectToMatlab (): Promise<MatlabSession> {
+    async connectToMatlab (createNew = false): Promise<MatlabSession> {
         // If MATLAB is already connected, do not try to connect again
         if (this.matlabSession != null) {
             return this.matlabSession
         }
 
-        // If MATLAB is actively connecting, wait and return that session
-        if (this.connectionPromise != null) {
-            const connectionPromise = this.connectionPromise;
-            // MATLAB is actively connecting
-            return await new Promise<MatlabSession>((resolve, reject) => {
-                connectionPromise.then(matlabSession => {
-                    resolve(matlabSession)
-                }).catch(reason => {
-                    reject(reason)
+        if (this.connectionPromise == null) {
+            if (createNew) this.ignoreStartupTarget = true
+            this.connectionPromise = this.openSession().then(matlabSession => {
+                this.matlabSession = matlabSession
+                matlabSession.eventEmitter.on('shutdown', () => {
+                    this.matlabSession = null
+                    this.eventEmitter.emit('disconnected')
                 })
+                this.eventEmitter.emit('connected')
+                return matlabSession
+            }).finally(() => {
+                this.connectionPromise = null
             })
         }
+        return await this.connectionPromise
+    }
 
-        // Use the supplied connection target, or launch a process owned by this server.
+    private async openSession (): Promise<MatlabSession> {
         const url = ConfigurationManager.getArgument(Argument.MatlabUrl)
         const certificatePath = ConfigurationManager.getArgument(Argument.MatlabCertificatePath)
         const apiKeyPath = ConfigurationManager.getArgument(Argument.MatlabApiKeyPath)
         const release = ConfigurationManager.getArgument(Argument.MatlabRelease)
-        if (url || certificatePath || apiKeyPath || release) {
-            return await this.connectToExternalMatlab(url, certificatePath, apiKeyPath, release)
+        if (!this.ignoreStartupTarget && (url || certificatePath || apiKeyPath || release)) {
+            return await connectToMatlab(url, certificatePath, apiKeyPath, release)
         }
-        return await this.connectToManagedMatlab()
+
+        const session = await ConfigurationManager.getSessionLaunchSettings()
+        const launchDesktop = session?.launchDesktop === true
+        if (session?.keepAlive === true) {
+            return await this.connectToNewPersistentMatlab(launchDesktop)
+        }
+        return await launchNewMatlab(this, launchDesktop)
+    }
+
+    private async connectToNewPersistentMatlab (launchDesktop: boolean): Promise<MatlabSession> {
+        const client = ClientConnection.getConnection()
+        LifecycleNotificationHelper.notifyConnectionStatusChange(ConnectionState.CONNECTING)
+        let target: RegisteredMatlabConnection
+        try {
+            target = await client.sendRequest<RegisteredMatlabConnection>('matlab/session/createPersistent', { launchDesktop })
+        } catch (error) {
+            LifecycleNotificationHelper.notifyConnectionStatusChange(ConnectionState.DISCONNECTED)
+            const message = error instanceof Error ? error.message : 'The MATLAB launcher failed.'
+            client.sendNotification(ShowMessageNotification.type, {
+                type: MessageType.Error,
+                message: 'Could not create a persistent MATLAB session. ' + message
+            })
+            throw error
+        }
+
+        try {
+            if (!target?.certificatePath || !target.apiKeyPath) throw new Error('Missing MATLAB session credentials')
+            return await connectToMatlab(target.url, target.certificatePath, target.apiKeyPath, target.release)
+        } catch {
+            LifecycleNotificationHelper.notifyConnectionStatusChange(ConnectionState.DISCONNECTED)
+            const message = 'MATLAB started, but the language server could not connect. Check the running session before retrying.'
+            client.sendNotification(ShowMessageNotification.type, { type: MessageType.Error, message })
+            throw new Error(message)
+        }
+    }
+
+    isRegisteredLocalSession (): boolean {
+        return this.matlabSession?.isRegisteredLocal === true
     }
 
     /**
@@ -122,55 +174,5 @@ export default class MatlabLifecycleManager {
      */
     getMatlabRelease (): string | null {
         return this.matlabSession == null ? null : this.matlabSession.getMatlabRelease()
-    }
-
-    /**
-     * Starts a new session with a locally installed MATLAB instance.
-     *
-     * @returns The new MATLAB session
-     */
-    private async connectToManagedMatlab (): Promise<MatlabSession> {
-        this.connectionPromise = launchNewMatlab(this)
-
-        return await new Promise<MatlabSession>((resolve, reject) => {
-            this.connectionPromise?.then(matlabSession => {
-                this.matlabSession = matlabSession
-                this.matlabSession.eventEmitter.on('shutdown', () => {
-                    this.matlabSession = null
-                    this.eventEmitter.emit('disconnected')
-                })
-                this.eventEmitter.emit('connected')
-                resolve(matlabSession)
-            }).catch(reason => {
-                reject(reason)
-            }).finally(() => {
-                this.connectionPromise = null
-            })
-        })
-    }
-
-    /**
-     * Connects to an existing MATLAB process over a local or remote URL.
-     *
-     * @returns The new MATLAB session
-     */
-    private async connectToExternalMatlab (url: string, certificatePath: string, apiKeyPath: string, release: string): Promise<MatlabSession> {
-        this.connectionPromise = connectToMatlab(url, certificatePath, apiKeyPath, release)
-
-        return await new Promise<MatlabSession>((resolve, reject) => {
-            this.connectionPromise?.then(matlabSession => {
-                this.matlabSession = matlabSession
-                this.matlabSession.eventEmitter.on('shutdown', () => {
-                    this.matlabSession = null
-                    this.eventEmitter.emit('disconnected')
-                })
-                this.eventEmitter.emit('connected')
-                resolve(matlabSession)
-            }).catch(reason => {
-                reject(reason)
-            }).finally(() => {
-                this.connectionPromise = null
-            })
-        })
     }
 }

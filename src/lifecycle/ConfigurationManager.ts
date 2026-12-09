@@ -41,6 +41,7 @@ interface CliArguments {
 export interface Settings {
     installPath: string
     matlabConnectionTiming: ConnectionTiming
+    session?: { launchDesktop?: boolean, keepAlive?: boolean }
     indexWorkspace: boolean
     telemetry: boolean
     maxFileSizeForAnalysis: number
@@ -146,6 +147,12 @@ export class ConfigurationManager {
         }
 
         return this.settings
+    }
+
+    /** Reads the current launch policy only when creating a session. */
+    async getSessionLaunchSettings (): Promise<Settings['session']> {
+        if (!this.hasConfigurationCapability) return this.settings.session
+        return await ClientConnection.getConnection().workspace.getConfiguration('MATLAB.session') as Settings['session']
     }
 
     /**
