@@ -2,6 +2,7 @@
 
 import { ChildProcess, execFile, ExecFileException } from 'child_process'
 import Logger from '../logging/Logger'
+import { getLocalDiagnosticOptions, managedDesktopEnabled, trace } from '../logging/SessionDiagnostics'
 import { Actions, reportTelemetryAction } from '../logging/TelemetryUtils'
 import NotificationService, { Notification } from '../notifications/NotificationService'
 import ConfigurationManager, { Argument } from './ConfigurationManager'
@@ -154,6 +155,7 @@ async function startMatlabSession (environmentVariables: NodeJS.ProcessEnv): Pro
         // Launch MATLAB process
         Logger.log('Launching MATLAB...')
         const { command, args } = await getMatlabLaunchCommand(outFile, launchDirectory)
+        trace('ls.session', { owner: 'managed', desktop: managedDesktopEnabled(), initializer: 'initmatlabls', ...getLocalDiagnosticOptions(false) })
         const envVars: NodeJS.ProcessEnv = {
             ...environmentVariables, // Environment variables that we want to to pass to MATLAB
             ...getProxyEnvironmentVariables() // Proxy specific environment variables.
@@ -239,9 +241,9 @@ export async function connectToMatlab (url: string, certificatePath = '', apiKey
             if (!certificate.isFile() || !certificate.size || !apiKey || /[\r\n]/.test(apiKey)) {
                 throw new Error('The MATLAB session credentials are incomplete')
             }
-            const connection = createLocalMatlabConnection(apiKey, {
-                endpoint: endpoint.href, transport: 'long-polling', waitForHandshake: true
-            })
+            const options = getLocalDiagnosticOptions(true)
+            trace('ls.session', { owner: 'external', desktop: true, entry: 'RegisterMATLABSession', ...options })
+            const connection = createLocalMatlabConnection(apiKey, { endpoint: endpoint.href, ...options })
             matlabSession.initialize(connection, release)
             await matlabSession.startConnection({ port: Number(endpoint.port || 443), certFile: certificatePath })
         } else {
@@ -485,9 +487,10 @@ async function getMatlabLaunchCommand (outFile: string, launchDirectory: string 
         '-memmgr', 'release', // Memory manager
         '-noAppIcon', // Hide MATLAB application icon in taskbar/dock, if applicable
         '-nosplash', // Hide splash screen
-        '-r', getMatlabStartupCommand(outFile), // Startup command
-        '-nodesktop' // Hide the MATLAB desktop
+        '-r', getMatlabStartupCommand(outFile) // Startup command
     ]
+    const showDesktop = managedDesktopEnabled()
+    if (!showDesktop) args.push('-nodesktop')
 
     if (launchDirectory != null) {
         // Specify MATLAB startup directory
@@ -502,7 +505,7 @@ async function getMatlabLaunchCommand (outFile: string, launchDirectory: string 
     }
 
     if (os.platform() === 'win32') {
-        args.push('-noDisplayDesktop') // Workaround for '-nodesktop' on Windows until a better solution is implemented
+        if (!showDesktop) args.push('-noDisplayDesktop') // Workaround for '-nodesktop' on Windows until a better solution is implemented
         args.push('-wait')
     }
 

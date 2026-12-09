@@ -36,6 +36,8 @@ import { handleInstallPathSettingChanged, handleSignInChanged, setupLicensingNot
 import PathSynchronizer from './lifecycle/PathSynchronizer'
 import { URI } from 'vscode-uri'
 import GraphicsPrewarmService from './lifecycle/GraphicsPrewarmService'
+import { configureSessionDiagnostics } from './logging/SessionDiagnostics'
+import { getCliArgs } from './utils/CliUtils'
 import TestingService from './providers/testing/TestingService'
 
 import { handleDefaultEditorConfigChange, setDefaultEditorVsCode } from './utils/DefaultEditorUtils'
@@ -50,6 +52,13 @@ export async function startServer (): Promise<void> {
 
     // Initialize Logger
     Logger.initialize(connection.console)
+    const cli = getCliArgs()
+    configureSessionDiagnostics({
+        enabled: cli.sessionDiagnostics === true,
+        managedDesktop: cli.sessionDiagnosticManagedDesktop === true,
+        transport: cli.sessionDiagnosticTransport ?? 'default',
+        handshake: cli.sessionDiagnosticHandshake ?? 'default'
+    }, message => Logger.log(message))
 
     // Instantiate services
     const matlabLifecycleManager = new MatlabLifecycleManager()
@@ -102,7 +111,9 @@ export async function startServer (): Promise<void> {
     mvm.on(IMVM.Events.stateChange, (state: MatlabMVMConnectionState) => {
         if (state === MatlabMVMConnectionState.CONNECTED) {
             // Handle when the MVM has connected
-            mvm.feval('matlabls.utils.startupHelper', 0, [])
+            void mvm.feval('matlabls.utils.startupHelper', 0, []).catch(() => {
+                Logger.warn('MATLAB startup helper did not complete')
+            })
 
             // Initiate workspace indexing
             void workspaceIndexer.indexWorkspace()
@@ -318,7 +329,9 @@ export async function startServer (): Promise<void> {
         // Trigger any post-save operations
         if (mvm.isReady()) {
             const filePath = URI.parse(params.document.uri).fsPath
-            void mvm.feval('matlabls.utils.saveHelper', 0, [filePath])
+            void mvm.feval('matlabls.utils.saveHelper', 0, [filePath]).catch(() => {
+                Logger.warn('MATLAB save helper did not complete')
+            })
         }
 
         void lintingSupportProvider.lintDocument(params.document)

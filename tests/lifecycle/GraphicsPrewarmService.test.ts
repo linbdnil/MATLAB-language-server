@@ -15,6 +15,7 @@ describe('GraphicsPrewarmService', () => {
 
     beforeEach(() => {
         mockMvm = getMockMvm()
+        mockMvm.feval.resolves(undefined)
         mockConfigurationManager = getMockConfigurationManager()
     })
     

@@ -2,6 +2,7 @@
 
 import NotificationService, { Notification } from '../notifications/NotificationService'
 import Logger from '../logging/Logger'
+import { enabled as sessionTracingEnabled, requestId as safeRequestId, trace, withIpcRequest } from '../logging/SessionDiagnostics'
 import MVM, { IMVM, MatlabMVMConnectionState, EvalRequest, EvalResponse, FEvalRequest, FEvalResponse, BreakpointRequest, PromptState } from './impl/MVM'
 
 /**
@@ -35,6 +36,7 @@ export default class MVMServer {
     }
 
     private _handleMvmStateChange (state: MatlabMVMConnectionState, release?: string): void {
+        if (sessionTracingEnabled) trace('ls.mvm.state', { state })
         this._notificationService.sendNotification(Notification.MVMStateChange, { state, release });
     }
 
@@ -45,11 +47,16 @@ export default class MVMServer {
             return;
         }
 
-        void this._mvm.eval(data.command, data.isUserEval, data.capabilitiesToRemove)?.then(() => {
+        const ipcId = sessionTracingEnabled ? safeRequestId(requestId) : undefined
+        if (sessionTracingEnabled) trace('ls.eval.request', { ipcId })
+        const pending = withIpcRequest(requestId, () => this._mvm.eval(data.command, data.isUserEval, data.capabilitiesToRemove))
+        void pending.then(() => {
+            if (sessionTracingEnabled) trace('ls.eval.reply', { ipcId, settled: 'resolved' })
             this._notificationService.sendNotification(Notification.MVMEvalComplete, {
                 requestId
             } as EvalResponse)
         }, (reason: unknown) => {
+            if (sessionTracingEnabled) trace('ls.eval.reply', { ipcId, settled: 'rejected' })
             if (data.isUserEval) {
                 Logger.warn('MATLAB command ended without a completion response')
             }
@@ -65,12 +72,18 @@ export default class MVMServer {
         if (requestId === undefined) {
             return;
         }
-        void this._mvm.feval(data.functionName, data.nargout, data.args, data.isUserEval, data.capabilitiesToRemove)?.then((result: unknown) => {
+        const ipcId = sessionTracingEnabled ? safeRequestId(requestId) : undefined
+        if (sessionTracingEnabled) trace('ls.feval.request', { ipcId })
+        const pending = withIpcRequest(requestId, () =>
+            this._mvm.feval(data.functionName, data.nargout, data.args, data.isUserEval, data.capabilitiesToRemove))
+        void pending.then((result: unknown) => {
+            if (sessionTracingEnabled) trace('ls.feval.reply', { ipcId, settled: 'resolved' })
             this._notificationService.sendNotification(Notification.MVMFevalComplete, {
                 requestId,
                 result
             } as FEvalResponse);
         }, (reason: unknown) => {
+            if (sessionTracingEnabled) trace('ls.feval.reply', { ipcId, settled: 'rejected' })
             this._notificationService.sendNotification(Notification.MVMFevalComplete, {
                 requestId,
                 result: { error: { id: 'MATLAB:RequestIncomplete', msg: reason instanceof Error ? reason.message : 'MATLAB did not return a function result.' } }
@@ -83,12 +96,12 @@ export default class MVMServer {
         if (requestId === undefined) {
             return;
         }
-        void this._mvm.setBreakpoint(data.fileName, data.lineNumber, data.condition, data.anonymousIndex)?.then((result: unknown) => {
+        void this._mvm.setBreakpoint(data.fileName, data.lineNumber, data.condition, data.anonymousIndex).then((result: unknown) => {
             this._notificationService.sendNotification(Notification.MVMSetBreakpointComplete, {
                 requestId,
                 result
             });
-        });
+        }, () => this._sendBreakpointFailure(Notification.MVMSetBreakpointComplete, requestId));
     }
 
     private _doClearBreakpoint (data: BreakpointRequest): void {
@@ -96,12 +109,19 @@ export default class MVMServer {
         if (requestId === undefined) {
             return;
         }
-        void this._mvm.clearBreakpoint(data.fileName, data.lineNumber, data.condition, data.anonymousIndex)?.then((result: unknown) => {
+        void this._mvm.clearBreakpoint(data.fileName, data.lineNumber, data.condition, data.anonymousIndex).then((result: unknown) => {
             this._notificationService.sendNotification(Notification.MVMClearBreakpointComplete, {
                 requestId,
                 result
             });
-        });
+        }, () => this._sendBreakpointFailure(Notification.MVMClearBreakpointComplete, requestId));
+    }
+
+    private _sendBreakpointFailure (notification: Notification, requestId: BreakpointRequest['requestId']): void {
+        this._notificationService.sendNotification(notification, {
+            requestId,
+            error: { error: { id: 'MATLAB:RequestIncomplete', msg: 'MATLAB did not complete the breakpoint request.' } }
+        })
     }
 
     private _doInterrupt (): void {
@@ -124,10 +144,12 @@ export default class MVMServer {
         this._notificationService.sendNotification(Notification.MVMInputPrompt, promptString);
     }
 
-    private _handlePromptChange (state: PromptState, isIdle: boolean): void {
+    private _handlePromptChange (state: PromptState, isIdle: boolean, wireSeq?: number): void {
+        if (sessionTracingEnabled) trace('ls.prompt.notify', { wireSeq, state, idle: isIdle })
         this._notificationService.sendNotification(Notification.MVMPromptChange, {
             state,
-            isIdle
+            isIdle,
+            wireSeq
         });
     }
 }

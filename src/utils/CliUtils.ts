@@ -13,6 +13,10 @@ export interface CliArgs {
     [Argument.MatlabApiKeyPath]?: string
     [Argument.MatlabRelease]?: string
     [Argument.SnippetIgnoreList]?: string
+    sessionDiagnostics?: boolean
+    sessionDiagnosticManagedDesktop?: boolean
+    sessionDiagnosticTransport?: 'default' | 'auto' | 'long-polling'
+    sessionDiagnosticHandshake?: 'default' | 'explicit' | 'lazy'
 }
 
 /**
@@ -59,6 +63,19 @@ function makeParser (): yargs.Argv<CliArgs> {
         type: 'string',
         description: 'A semi-colon separated list of MATLAB code snippets to ignore',
         default: ''
+    }).option('sessionDiagnostics', {
+        type: 'boolean',
+        default: false,
+        description: 'Trace MATLAB session messages using allowlisted metadata'
+    }).option('sessionDiagnosticManagedDesktop', {
+        type: 'boolean',
+        default: false
+    }).option('sessionDiagnosticTransport', {
+        choices: ['default', 'auto', 'long-polling'] as const,
+        default: 'default' as const
+    }).option('sessionDiagnosticHandshake', {
+        choices: ['default', 'explicit', 'lazy'] as const,
+        default: 'default' as const
     }).usage(
         'Usage: $0 {--node-ipc | --stdio | --socket=socket} options\n' +
         '\n' +
