@@ -49,6 +49,7 @@ export interface Settings {
     prewarmGraphics: boolean
     defaultEditor: boolean
     enableExecutionCodeActions: boolean
+    enableSessionOutputLogging: boolean
     [otherKey: string]: any // Other settings not explicitly used by the language server
 }
 
@@ -61,7 +62,8 @@ const DEFAULT_SETTINGS: Settings = {
     signIn: false,
     prewarmGraphics: true,
     defaultEditor: true,
-    enableExecutionCodeActions: false
+    enableExecutionCodeActions: false,
+    enableSessionOutputLogging: false
 }
 
 export class ConfigurationManager {
@@ -69,6 +71,8 @@ export class ConfigurationManager {
 
     private settings: Settings
     private hasFetchedInitialConfiguration = false
+    private configurationRequest = 0
+    private appliedOutputConfigurationRequest = 0
 
     // Holds additional command line arguments that are not part of the configuration
     private readonly additionalArguments: CliArguments
@@ -90,7 +94,8 @@ export class ConfigurationManager {
             signIn: DEFAULT_SETTINGS.signIn,
             prewarmGraphics: DEFAULT_SETTINGS.prewarmGraphics,
             defaultEditor: DEFAULT_SETTINGS.defaultEditor,
-            enableExecutionCodeActions: false
+            enableExecutionCodeActions: false,
+            enableSessionOutputLogging: DEFAULT_SETTINGS.enableSessionOutputLogging
         }
 
         this.additionalArguments = {
@@ -175,9 +180,19 @@ export class ConfigurationManager {
      */
     private async fetchConfiguration (): Promise<void> {
         const connection = ClientConnection.getConnection()
-        const configuration = await connection.workspace.getConfiguration('MATLAB') as Settings
-        Object.assign(this.settings, configuration, { enableExecutionCodeActions: configuration?.enableExecutionCodeActions === true })
+        const request = ++this.configurationRequest
+        const configuration = await connection.workspace.getConfiguration('MATLAB') as Partial<Settings> | null
+        const previousOutputLogging = this.settings.enableSessionOutputLogging
+        Object.assign(this.settings, configuration, {
+            enableExecutionCodeActions: configuration?.enableExecutionCodeActions === true,
+            enableSessionOutputLogging: previousOutputLogging
+        })
         this.hasFetchedInitialConfiguration = true
+        // An older workspace reply must not undo a newer opt-out.
+        if (request > this.appliedOutputConfigurationRequest) {
+            this.appliedOutputConfigurationRequest = request
+            this.updateSessionOutputLogging(configuration?.enableSessionOutputLogging === true)
+        }
     }
 
     /**
@@ -205,9 +220,15 @@ export class ConfigurationManager {
         if (this.hasConfigurationCapability) {
             await this.fetchConfiguration()
         } else {
-            const configuration = params.settings?.MATLAB as Settings | undefined
+            const configuration = params.settings?.MATLAB as Partial<Settings> | undefined
             if (configuration != null) {
-                this.settings = { ...configuration, enableExecutionCodeActions: configuration.enableExecutionCodeActions === true }
+                this.settings = {
+                    ...this.settings,
+                    ...configuration,
+                    enableExecutionCodeActions: configuration.enableExecutionCodeActions === true,
+                    enableSessionOutputLogging: this.settings.enableSessionOutputLogging
+                }
+                this.updateSessionOutputLogging(configuration.enableSessionOutputLogging === true)
             }
         }
 
@@ -216,11 +237,19 @@ export class ConfigurationManager {
         }
     }
 
+    private updateSessionOutputLogging (enabled: boolean): void {
+        if (enabled === this.settings.enableSessionOutputLogging) return
+        this.settings.enableSessionOutputLogging = enabled
+        // Handle initial configuration and live changes through the same callback.
+        this.settingChangeCallbacks.get('enableSessionOutputLogging')?.(this.settings)
+    }
+
     private compareSettingChanges (oldConfiguration: Settings, newConfiguration: Settings): void {
         const keys = Object.keys(oldConfiguration)
 
         for (let i = 0; i < keys.length; i++) {
             const settingName = keys[i]
+            if (settingName === 'enableSessionOutputLogging') continue
             const oldValue = oldConfiguration[settingName]
             const newValue = newConfiguration[settingName]
 

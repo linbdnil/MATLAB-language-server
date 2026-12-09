@@ -4,6 +4,12 @@
 - 全量回归、VSIX 打包、扩展安装、完整跨编辑器验收及 Git 提交或推送均按用户明确要求执行。包版本、依赖和 LS 子模块由维护者显式更新。
 - 通信、执行状态、进程生命周期等高风险改动，应增加必要的专项验证并说明原因。精简日志，保留必要的正确性检查，不操作科研 MATLAB Session。
 
+## LS 开发与集成
+
+- LS 功能开发默认在独立仓库 `D:/Dev/MATLAB-language-server` 进行。LS 定向测试、编译和 Zed 实机验收均使用该仓库及其构建产物。
+- Extension 的 `server` 子模块用于集成已验收的 LS checkpoint。先在独立仓库提交，再由维护者通过 Git 更新子模块引用。日常同步通过 Git 完成。
+- 提供实机验收步骤前，明确核对源码所在 checkout、实际构建产物的绝对路径及编辑器实际加载的路径。
+
 ## Roadmap 协作
 
 - 两个 fork 共用 Extension 仓库 `concise` 分支的 [Roadmap](https://github.com/linbdnil/MATLAB-extension-for-vscode/blob/concise/docs/roadmap.md)。有 Extension checkout 时，优先读取其中的 `docs/roadmap.md`，以便纳入尚未发布的更新。

@@ -8,6 +8,7 @@ import ClientCapabilitiesManager from './lifecycle/ClientCapabilitiesManager'
 import ConfigurationManager, { ConnectionTiming } from './lifecycle/ConfigurationManager'
 import MatlabLifecycleManager from './lifecycle/MatlabLifecycleManager'
 import Logger from './logging/Logger'
+import SessionOutputLogger from './logging/SessionOutputLogger'
 import { Actions, reportTelemetryAction } from './logging/TelemetryUtils'
 import NotificationService, { Notification } from './notifications/NotificationService'
 import CompletionSupportProvider from './providers/completion/CompletionSupportProvider'
@@ -66,6 +67,10 @@ export async function startServer (): Promise<void> {
     const matlabLifecycleManager = new MatlabLifecycleManager()
 
     const mvm = new MVM(matlabLifecycleManager, Logger);
+    const sessionOutputLogger = new SessionOutputLogger(mvm, connection)
+    ConfigurationManager.addSettingCallback('enableSessionOutputLogging', configuration => {
+        sessionOutputLogger.setEnabled(configuration.enableSessionOutputLogging)
+    })
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     const matlabDebugAdaptor = new MatlabDebugAdaptorServer(mvm, new DebugServices(mvm));
 
@@ -245,6 +250,7 @@ export async function startServer (): Promise<void> {
 
     // Handles a shutdown request
     connection.onShutdown(async () => {
+        sessionOutputLogger.setEnabled(false)
         // Shut down MATLAB
         matlabLifecycleManager.disconnectFromMatlab()
 
