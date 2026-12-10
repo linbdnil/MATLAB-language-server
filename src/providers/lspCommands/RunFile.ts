@@ -90,38 +90,58 @@ function firstCodeLine (text: string): string {
     return ''
 }
 
-export async function prepareRunFile (mvm: Pick<MVM, 'feval'>, target: FileTarget, text: string, check: () => void, checkConfiguration: () => Promise<void>): Promise<string> {
-    const initial = await readSavedFile(target.filename, text)
+export async function prepareRunFile (
+    mvm: Pick<MVM, 'feval'>,
+    target: FileTarget,
+    text: string,
+    check: () => void,
+    checkConfiguration: () => Promise<void>,
+    trace?: (message: string) => void
+): Promise<string> {
+    async function preflight<T> (stage: string, operation: () => Promise<T>): Promise<T> {
+        trace?.(`${stage} begin`)
+        try {
+            const value = await operation()
+            trace?.(`${stage} returned`)
+            return value
+        } catch (error) {
+            trace?.(`${stage} rejected`)
+            throw error
+        }
+    }
+
+    const initial = await preflight('read saved file', async () => await readSavedFile(target.filename, text))
     check()
-    const [candidate, status] = result(await mvm.feval('mdbfileonpath', 2, [initial.filename]))
+    const [candidate, status] = result(await preflight('mdbfileonpath', async () => await mvm.feval('mdbfileonpath', 2, [initial.filename])))
     check()
     if (status === 0) refused('MATLAB cannot run this file from the current folder or search path.')
     if (typeof status === 'number' && [2, 3, 4, 5, 6, 7, 17, 19].includes(status)) refused('The file is shadowed in MATLAB.')
-    if (status !== 1 || !await sameFile(candidate, initial.filename)) refused('MATLAB could not confirm the Run File target.')
+    if (status !== 1 || !await preflight('compare mdbfileonpath target', async () => await sameFile(candidate, initial.filename))) refused('MATLAB could not confirm the Run File target.')
     check()
 
     const lookup = `builtin('which',${quote(target.name)})`
-    const [resolved] = result(await mvm.feval('evalin', 1, ['base', lookup]))
+    const [resolved] = result(await preflight('evalin which', async () => await mvm.feval('evalin', 1, ['base', lookup])))
     check()
-    if (typeof resolved !== 'string' || /[\r\n]/.test(resolved) || !await sameFile(resolved, initial.filename)) refused('MATLAB resolves the command to a different or unconfirmed file.')
+    if (typeof resolved !== 'string' || /[\r\n]/.test(resolved) || !await preflight('compare which target', async () => await sameFile(resolved, initial.filename))) refused('MATLAB resolves the command to a different or unconfirmed file.')
     check()
 
     const header = firstCodeLine(text)
     if (/^classdef\b/.test(header)) refused('Run File supports ordinary scripts and functions with zero input parameters.')
     // Refresh MATLAB's cached source using the existing save helper.
-    const refresh: unknown = await mvm.feval('matlabls.utils.saveHelper', 0, [initial.filename])
+    const refresh: unknown = await preflight('matlabls.utils.saveHelper', async () =>
+        await mvm.feval('matlabls.utils.saveHelper', 0, [initial.filename]))
     check()
     if (typeof refresh === 'object' && refresh !== null && 'error' in refresh) refused('MATLAB could not refresh the saved file.')
 
     if (/^function\b/.test(header)) {
-        const [inputs] = result(await mvm.feval('nargin', 1, [target.name]))
+        const [inputs] = result(await preflight('nargin', async () => await mvm.feval('nargin', 1, [target.name])))
         check()
         if (inputs !== 0) refused('Run File only supports functions with zero input parameters.')
     }
 
-    await checkConfiguration()
+    await preflight('check configuration', checkConfiguration)
     check()
-    const final = await readSavedFile(target.filename, text)
+    const final = await preflight('recheck saved file', async () => await readSavedFile(target.filename, text))
     if (initial.filename !== final.filename || initial.identity !== final.identity || !initial.bytes.equals(final.bytes)) {
         refused('The file changed while preparing Run File. Request a new Code Action.')
     }

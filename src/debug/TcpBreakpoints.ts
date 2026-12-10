@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import type { DebugProtocol } from '@vscode/debugprotocol'
 import type { IMVM } from '../mvm/impl/MVM'
@@ -15,12 +14,8 @@ interface RequestedBreakpoint {
     id: number
     line: number
     condition: string
-    marker?: string
-}
-
-interface OwnedBreakpoint {
-    file: string
-    condition: string
+    location?: MatlabBreakpoint
+    verified: boolean
 }
 
 function fileKey (file: string): string {
@@ -33,6 +28,10 @@ function isAbsolute (file: string): boolean {
 
 function isLine (line: unknown): line is number {
     return typeof line === 'number' && Number.isSafeInteger(line) && line > 0
+}
+
+function sameLocation (left: MatlabBreakpoint, right: MatlabBreakpoint): boolean {
+    return fileKey(left.file) === fileKey(right.file) && left.line === right.line && left.anonymous === right.anonymous
 }
 
 function hasError (value: unknown): boolean {
@@ -80,17 +79,12 @@ function unsupported (point: DebugProtocol.SourceBreakpoint): string | undefined
 
 export default class TcpBreakpoints {
     private readonly requests = new Map<string, Map<number, RequestedBreakpoint>>()
-    private readonly owned = new Map<string, OwnedBreakpoint>()
     private nextId = 1
 
     constructor (
         private readonly mvm: Pick<IMVM, 'feval' | 'setBreakpoint' | 'clearBreakpoint'>,
         private readonly assertActive: () => void
     ) {}
-
-    get hasOwnedBreakpoints (): boolean {
-        return this.owned.size !== 0
-    }
 
     async set (args: DebugProtocol.SetBreakpointsArguments): Promise<DebugProtocol.Breakpoint[]> {
         this.assertActive()
@@ -106,60 +100,97 @@ export default class TcpBreakpoints {
         const canonical = result(await this.call(async () => await this.mvm.feval('builtin', 1, ['_canonicalizepath', sourcePath])))
         if (typeof canonical !== 'string' || !isAbsolute(canonical)) throw new Error('MATLAB did not resolve the breakpoint source path.')
         const key = fileKey(canonical)
-        const previous = this.requests.get(key)
+        const previous = this.requests.get(key) ?? new Map<number, RequestedBreakpoint>()
         const selected = new Map<number, RequestedBreakpoint>()
         const conflicts = new Set<number>()
         for (const point of requested) {
             if (unsupported(point) !== undefined) continue
-            const condition = point.condition?.trim() ?? ''
+            const condition = point.condition ?? ''
             const duplicate = selected.get(point.line)
             if (duplicate !== undefined) {
                 if (duplicate.condition !== condition) conflicts.add(point.line)
                 continue
             }
-            const old = previous?.get(point.line)
+            const old = previous.get(point.line)
             selected.set(point.line, {
                 id: old?.id ?? this.nextId++,
                 line: point.line,
                 condition,
-                marker: old !== undefined && old.condition === condition ? old.marker : undefined
+                location: old?.location,
+                verified: false
             })
         }
         for (const line of conflicts) selected.delete(line)
-        const keptMarkers = new Set(Array.from(selected.values(), point => point.marker))
-        for (const [marker, owned] of this.owned) {
-            if (owned.file === key && !keptMarkers.has(marker)) await this.remove(marker)
-        }
-        if (selected.size > 0) this.requests.set(key, selected)
-        else this.requests.delete(key)
-
-        const locations = new Map<number, DebugProtocol.Breakpoint>()
+        const messages = new Map<number, string>()
+        const requestedLines = new Set(requested.map(point => point.line))
         const source = { ...args.source, path: canonical }
-        // Add in increasing order so earlier breakpoints do not start behind later requests.
-        const ordered = Array.from(selected.values()).sort((a, b) => a.line - b.line)
-        for (const point of ordered) {
-            const placed = await this.place(canonical, point)
-            locations.set(point.line, {
-                id: point.id,
-                verified: typeof placed !== 'string',
-                source: typeof placed === 'string' ? source : { ...source, path: placed.file },
-                line: typeof placed === 'string' ? point.line : placed.line,
-                message: typeof placed === 'string' ? placed : undefined
-            })
+        let snapshot = await this.status()
+        this.requests.set(key, previous)
+
+        // Resolve retained and new references before removing anything. Different
+        // requested lines can resolve to the same native breakpoint.
+        for (const point of [...selected.values()].sort((a, b) => a.line - b.line)) {
+            const old = previous.get(point.line)
+            const current = this.find(snapshot, point, canonical)
+            const changed = old?.condition !== point.condition
+            let message: string | undefined
+            if (current?.condition === point.condition) {
+                point.location = current
+            } else if (changed) {
+                if (current === undefined && this.hasPFileBreakpoint(snapshot, canonical)) {
+                    message = 'MATLAB has a breakpoint in the corresponding P-file. Choose the native breakpoint source.'
+                } else {
+                    const target = current ?? { file: canonical, line: point.line, anonymous: 0 }
+                    const condition = point.condition === '' ? undefined : point.condition
+                    const response: unknown = await this.call(async () =>
+                        await this.mvm.setBreakpoint(target.file, target.line, condition, target.anonymous))
+                    const before = snapshot
+                    snapshot = await this.status()
+                    const matches = snapshot.filter(candidate => candidate.condition === point.condition &&
+                        (current !== undefined
+                            ? sameLocation(candidate, current)
+                            : fileKey(candidate.file) === key && candidate.line >= point.line &&
+                            !before.some(existing => sameLocation(existing, candidate) && existing.condition === candidate.condition)))
+                    if (!hasError(response) && matches.length === 1) {
+                        point.location = matches[0]
+                    } else {
+                        message = 'MATLAB could not verify the breakpoint change.'
+                    }
+                }
+            }
+            previous.set(point.line, point)
+            if (message !== undefined) messages.set(point.line, message)
         }
-        this.assertActive()
+        for (const [line, point] of previous) {
+            // Invalid or conflicting entries do not express deletion.
+            if (requestedLines.has(line)) continue
+            const location = point.location
+            if (location !== undefined &&
+                ![...previous.values()].some(other => requestedLines.has(other.line) &&
+                    other.location !== undefined && sameLocation(other.location, location)) &&
+                snapshot.some(candidate => sameLocation(candidate, location))) {
+                const response: unknown = await this.call(async () =>
+                    await this.mvm.clearBreakpoint(location.file, location.line, undefined, location.anonymous))
+                snapshot = await this.status()
+                if (hasError(response) || snapshot.some(candidate => sameLocation(candidate, location))) {
+                    throw new Error('MATLAB could not verify removal of the mapped breakpoint.')
+                }
+            }
+            previous.delete(line)
+        }
+        if (previous.size === 0) this.requests.delete(key)
         return requested.map(point => {
             const reason = unsupported(point)
             if (reason !== undefined) return unverified(point, reason)
             if (conflicts.has(point.line)) return unverified(point, 'Conflicting conditions were requested on this MATLAB line.')
-            return locations.get(point.line) ?? unverified(point, 'MATLAB could not verify this breakpoint.')
+            const mapped = selected.get(point.line)
+            if (mapped === undefined) return unverified(point, 'MATLAB could not verify this breakpoint.')
+            mapped.verified = this.isVerified(snapshot, mapped)
+            return {
+                ...this.asDap(mapped, source),
+                message: mapped.verified ? undefined : messages.get(point.line) ?? 'The MATLAB breakpoint does not match this request.'
+            }
         })
-    }
-
-    async clear (): Promise<void> {
-        this.assertActive()
-        for (const marker of this.owned.keys()) await this.remove(marker)
-        this.requests.clear()
     }
 
     private async call<T> (request: () => Promise<T>): Promise<T> {
@@ -177,72 +208,49 @@ export default class TcpBreakpoints {
         return statusRecords(result(await this.call(async () => await this.mvm.feval('evalin', 1, ['base', expression]))))
     }
 
-    private async place (file: string, point: RequestedBreakpoint): Promise<MatlabBreakpoint | string> {
-        const key = fileKey(file)
-        const before = await this.status()
-        const current = before.filter(existing => fileKey(existing.file) === key)
-        if (point.marker !== undefined) {
-            const retained = before.filter(existing => existing.condition === point.marker)
-            if (retained.length === 1 && fileKey(retained[0].file) === key) return retained[0]
-            if (retained.length > 0) return 'MATLAB could not confirm the existing session breakpoint location.'
-            this.owned.delete(point.marker)
-            point.marker = undefined
-        }
-
-        const exact = current.filter(existing => existing.line === point.line && existing.anonymous === 0)
-        if (exact.length === 1) {
-            const existing = exact[0]
-            const owned = this.owned.get(existing.condition)
-            if ((owned?.condition ?? existing.condition) === point.condition) {
-                if (owned !== undefined) point.marker = existing.condition
-                return existing
+    async refresh (): Promise<DebugProtocol.Breakpoint[]> {
+        if (this.requests.size === 0) return []
+        const snapshot = await this.status()
+        const changes: DebugProtocol.Breakpoint[] = []
+        for (const requests of this.requests.values()) {
+            for (const point of requests.values()) {
+                const location = point.location
+                if (location === undefined) continue
+                const verified = this.isVerified(snapshot, point)
+                if (point.verified !== verified) {
+                    point.verified = verified
+                    changes.push(this.asDap(point, { path: location.file }))
+                }
             }
         }
-        // MATLAB may move a request forward to an executable line. Do not probe by writing
-        // where the requested or relocated line could replace an existing breakpoint.
-        const pFile = /\.m$/i.test(file) ? fileKey(file.slice(0, -1) + 'p') : undefined
-        if (current.some(existing => existing.line >= point.line) ||
-            before.some(existing => pFile !== undefined && fileKey(existing.file) === pFile)) {
-            return 'An existing MATLAB breakpoint could be overwritten. Choose an executable line without this conflict.'
-        }
-
-        const nonce = `matlabls_${randomUUID()}`
-        const tag = `builtin('strcmp','${nonce}','${nonce}')`
-        const marker = point.condition === '' ? tag : `${tag} && (${point.condition})`
-        // Track before writing: a lost reply may still leave a breakpoint in MATLAB.
-        this.owned.set(marker, { file: key, condition: point.condition })
-        point.marker = marker
-        const response: unknown = await this.call(async () => await this.mvm.setBreakpoint(file, point.line, marker))
-        const after = await this.status()
-        const matches = after.filter(existing => existing.condition === marker)
-        if (matches.length === 0) {
-            this.owned.delete(marker)
-            point.marker = undefined
-        }
-        if (hasError(response) || matches.length !== 1 || fileKey(matches[0].file) !== key || matches[0].line < point.line) {
-            return 'MATLAB could not verify where it placed this breakpoint.'
-        }
-        return matches[0]
+        return changes
     }
 
-    private async remove (marker: string): Promise<void> {
-        const before = await this.status()
-        const matches = before.filter(point => point.condition === marker)
-        if (matches.length > 1) throw new Error('MATLAB reported multiple locations for a session breakpoint. Cleanup was skipped.')
-        const point = matches[0]
-        if (point !== undefined) {
-            if (before.filter(other => fileKey(other.file) === fileKey(point.file) && other.line === point.line &&
-                other.anonymous === point.anonymous).length !== 1) {
-                throw new Error('MATLAB breakpoint ownership is ambiguous. Cleanup was skipped.')
-            }
-            // Desktop can still make edits between this snapshot and the MVM call.
-            const response: unknown = await this.call(async () => await this.mvm.clearBreakpoint(
-                point.file, point.line, undefined, point.anonymous === 0 ? undefined : point.anonymous
-            ))
-            if (hasError(response) || (await this.status()).some(existing => existing.condition === marker)) {
-                throw new Error('MATLAB did not confirm it removed the session breakpoint.')
-            }
+    private isVerified (snapshot: MatlabBreakpoint[], point: RequestedBreakpoint): boolean {
+        const location = point.location
+        return location !== undefined && snapshot.some(candidate => sameLocation(candidate, location) &&
+            candidate.condition === point.condition)
+    }
+
+    private asDap (point: RequestedBreakpoint, source: DebugProtocol.Source): DebugProtocol.Breakpoint {
+        const location = point.location
+        return {
+            id: point.id,
+            verified: point.verified,
+            source: location === undefined ? source : { ...source, path: location.file },
+            line: location?.line ?? point.line
         }
-        this.owned.delete(marker)
+    }
+
+    private find (snapshot: MatlabBreakpoint[], point: RequestedBreakpoint, file: string): MatlabBreakpoint | undefined {
+        const location = point.location
+        return snapshot.find(candidate => location !== undefined && sameLocation(candidate, location)) ??
+            snapshot.find(candidate => fileKey(candidate.file) === fileKey(file) && candidate.line === point.line && candidate.anonymous === 0)
+    }
+
+    private hasPFileBreakpoint (snapshot: MatlabBreakpoint[], file: string): boolean {
+        if (!/\.m$/i.test(file)) return false
+        const pFile = fileKey(file.slice(0, -1) + 'p')
+        return snapshot.some(existing => fileKey(existing.file) === pFile)
     }
 }

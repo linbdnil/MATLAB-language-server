@@ -17,6 +17,7 @@ const requestTimeout = 15_000
 const attachTimeout = 5_000
 const drainTimeout = 1_000
 const terminateHandshakeTimeout = 2_000
+const tracedCommands = new Set(['attach', 'setBreakpoints', 'continue', 'next', 'stepIn', 'stepOut', 'pause', 'terminate', 'disconnect'])
 
 type Target = IMVM & { isReady: () => boolean }
 type RunFile = Pick<ExecutionCodeActionProvider,
@@ -25,6 +26,7 @@ type RunFile = Pick<ExecutionCodeActionProvider,
 export interface TcpDebugOptions {
     port: number
     token: string
+    trace?: boolean
 }
 
 export function readTcpDebugOptions (env: NodeJS.ProcessEnv, stdio: boolean): TcpDebugOptions | undefined {
@@ -37,18 +39,14 @@ export function readTcpDebugOptions (env: NodeJS.ProcessEnv, stdio: boolean): Tc
     if (token === undefined || !/^[a-zA-Z0-9_-]{32,128}$/.test(token)) {
         throw new Error('Set MATLAB_LS_DAP_TOKEN to a random 32–128 character URL-safe token.')
     }
-    return { port: Number(port), token }
+    return { port: Number(port), token, trace: env.MATLAB_LS_DAP_TRACE === '1' }
 }
 
 type State = 'new' | 'initialized' | 'attached' | 'configured' | 'terminating' | 'closing'
 interface RequestTarget {
     run?: RunFileExecutionToken
     pause?: number
-}
-
-interface BreakpointCleanup {
-    generation: number
-    run: (signal: AbortSignal) => Promise<void>
+    breakpointTarget?: { pause: number | undefined }
 }
 
 class SocketAdaptor extends MatlabDebugAdaptor {
@@ -83,22 +81,26 @@ class TcpDebugSession extends dap.DebugSession {
     private activeRequest?: string
     private readonly outstanding = new Set<DebugProtocol.Response>()
     private ended = false
-    private cleanupSignal?: AbortSignal
     private restoring = false
     private resumePausedExecution = false
     private pause?: number
+    private continuePending = false
     private requiredPause?: number
+    private breakpointTarget?: RequestTarget['breakpointTarget']
     private nextFrameId = 1
     private readonly frames = new Map<number, number>()
     private readonly adapter: SocketAdaptor
     private readonly breakpoints: TcpBreakpoints
+    private breakpointRefreshPending = false
+    private breakpointRefreshQueued = false
     private readonly input = new BoundedDapInput()
 
     constructor (
         private readonly socket: Socket,
         services: DebugServices,
         private readonly server: TcpDebugServer,
-        private readonly generation: number
+        private readonly generation: number,
+        private readonly sessionId: number
     ) {
         super()
         this.setRunAsServer(true)
@@ -120,13 +122,24 @@ class TcpDebugSession extends dap.DebugSession {
         })
         this.breakpoints = new TcpBreakpoints(guardedMvm, () => {
             this.checkTarget()
-            if (this.ended && this.cleanupSignal === undefined) throw new Error('The debug adapter disconnected.')
             this.server.checkBreakpointPrompt()
+            if (this.breakpointTarget?.pause !== this.server.pause) {
+                throw new Error('The MATLAB breakpoint prompt has changed.')
+            }
         })
 
         this.setupTimer = setTimeout(() => this.close(), attachTimeout)
         this.on('error', () => this.close())
-        this.onDidSendMessage(() => {
+        // ProtocolServer assigns seq and writes to the socket before firing this event.
+        this.onDidSendMessage(outbound => {
+            const message = outbound as DebugProtocol.ProtocolMessage
+            if (message.type === 'response') {
+                const response = message as DebugProtocol.Response
+                this.trace(`tx dapSeq=${response.seq} response command=${response.command} request_seq=${response.request_seq} success=${String(response.success)}`)
+            } else if (message.type === 'event') {
+                const event = message as DebugProtocol.Event
+                this.trace(`tx dapSeq=${event.seq} event command=${event.event} request_seq=-`)
+            }
             if (socket.writableLength > 2 * 1024 * 1024) socket.destroy()
         })
         socket.once('close', () => this.close())
@@ -142,12 +155,6 @@ class TcpDebugSession extends dap.DebugSession {
     }
 
     private checkTarget (): void {
-        if (this.cleanupSignal !== undefined) {
-            this.cleanupSignal.throwIfAborted()
-            if (!this.server.hasGeneration(this.generation)) throw new Error('The MATLAB connection ended.')
-            this.server.checkBreakpointPrompt()
-            return
-        }
         if (!(this.server.isCurrent(this, this.generation) ||
             (this.restoring && this.server.isRecovering(this, this.generation))) ||
             (this.requiredPause !== undefined && this.requiredPause !== this.server.pause)) {
@@ -157,7 +164,7 @@ class TcpDebugSession extends dap.DebugSession {
 
     private command<T> (run: () => T): T {
         this.checkTarget()
-        if (this.ended && this.cleanupSignal === undefined && !this.restoring) throw new Error('The debug adapter disconnected.')
+        if (this.ended && !this.restoring) throw new Error('The debug adapter disconnected.')
         return run()
     }
 
@@ -178,11 +185,18 @@ class TcpDebugSession extends dap.DebugSession {
         this.outstanding.delete(response)
     }
 
+    private trace (message: string): void {
+        this.server.trace(`session=${this.sessionId} pause=${this.pause ?? '-'} ${message}`)
+    }
+
     protected dispatchRequest (request: DebugProtocol.Request): void {
         if (this.ended) return
         if (!Number.isSafeInteger(request.seq) || typeof request.command !== 'string') {
             this.close()
             return
+        }
+        if (tracedCommands.has(request.command)) {
+            this.trace(`rx request command=${request.command} request_seq=${request.seq} run=${String(this.server.ownedRun(this) !== undefined)}`)
         }
         const response = new dap.Response(request)
         if (this.state === 'terminating') {
@@ -190,7 +204,11 @@ class TcpDebugSession extends dap.DebugSession {
             else this.fail(response, 'The MATLAB connection ended.')
             return
         }
-        const target: RequestTarget = { run: this.server.ownedRun(this), pause: this.pause }
+        const target: RequestTarget = {
+            run: this.server.ownedRun(this),
+            pause: this.pause,
+            breakpointTarget: this.server.hasBreakpointPrompt ? { pause: this.server.pause } : undefined
+        }
         if (request.command === 'disconnect' && request.arguments?.terminateDebuggee !== true) {
             this.finish(response)
             return
@@ -198,8 +216,7 @@ class TcpDebugSession extends dap.DebugSession {
         if (this.configured && this.requiredPause === undefined && this.server.isRunningDebuggee() &&
             (request.command === 'terminate' || request.command === 'disconnect')) {
             try {
-                this.server.interruptOwnedRun(this, target.run)
-                this.finish(response)
+                this.finish(response, this.server.interruptOwnedRun(this, target.run))
             } catch (error) {
                 this.fail(response, error instanceof Error ? error.message : 'MATLAB could not be interrupted.')
             }
@@ -226,7 +243,16 @@ class TcpDebugSession extends dap.DebugSession {
             } finally {
                 clearTimeout(timer)
                 this.requiredPause = undefined
+                this.breakpointTarget = undefined
                 this.activeRequest = undefined
+                if (this.continuePending) {
+                    this.continuePending = false
+                    // A late Continue response can overwrite a newer stopped event in Zed.
+                    if (this.configured && this.server.isCurrent(this, this.generation) &&
+                        this.pause !== undefined && this.pause !== target.pause && this.pause === this.server.pause) {
+                        this.sendStopped()
+                    }
+                }
             }
         })
     }
@@ -282,29 +308,46 @@ class TcpDebugSession extends dap.DebugSession {
                 this.sendEvent(new dap.InitializedEvent())
                 return
             case 'disconnect':
-                if (args.terminateDebuggee === true && this.configured) await this.server.stopOwnedRun(this, target)
-                this.finish(response)
+            case 'terminate': {
+                const terminate = request.command === 'terminate'
+                if (terminate && !this.configured) throw new Error('Attach and configure the debugger before stopping.')
+                const stopSubmitted = this.configured && (terminate || args.terminateDebuggee === true)
+                    ? await this.server.stopOwnedRun(this, target)
+                    : undefined
+                this.activeRequest = undefined
+                if (this.continuePending) {
+                    this.continuePending = false
+                    // A late Continue response can overwrite a newer stopped event in Zed.
+                    if (this.configured && this.server.isCurrent(this, this.generation) &&
+                        this.pause !== undefined && this.pause !== target.pause && this.pause === this.server.pause) {
+                        this.sendStopped()
+                    }
+                }
+                this.finish(response, stopSubmitted)
                 return
-            case 'terminate':
-                if (!this.configured) throw new Error('Attach and configure the debugger before stopping.')
-                await this.server.stopOwnedRun(this, target)
-                this.finish(response)
-                return
+            }
         }
 
         if (this.state !== 'attached' && !this.configured) throw new Error('Attach the debugger first.')
         this.checkTarget()
         switch (request.command) {
-            case 'setBreakpoints':
-                response.body = { breakpoints: await this.server.updateBreakpoints(async () => await this.breakpoints.set(args)) }
+            case 'setBreakpoints': {
+                if (target.breakpointTarget === undefined || target.breakpointTarget.pause !== this.server.pause) {
+                    throw new Error('Wait for MATLAB to become idle or pause before changing breakpoints.')
+                }
+                this.breakpointTarget = target.breakpointTarget
+                const breakpoints = await this.server.updateBreakpoints(async () => await this.breakpoints.set(args))
+                response.body = { breakpoints }
                 this.reply(response)
                 return
+            }
             case 'configurationDone':
                 if (this.configured) throw new Error('The debugger is already configured.')
                 this.state = 'configured'
                 clearTimeout(this.setupTimer)
                 this.reply(response)
                 this.server.replayPause(this, this.resumePausedExecution)
+                this.refreshBreakpoints()
                 return
             case 'threads':
                 this.adapter.threadsRequest(response as DebugProtocol.ThreadsResponse)
@@ -348,6 +391,8 @@ class TcpDebugSession extends dap.DebugSession {
                     stepIn: this.adapter.stepInRequest,
                     stepOut: this.adapter.stepOutRequest
                 }
+                this.trace(`submit MATLAB ${request.command} request_seq=${request.seq}`)
+                this.continuePending = request.command === 'continue'
                 await handlers[request.command].call(this.adapter, response as DebugProtocol.ContinueResponse, args)
                 break
             }
@@ -362,17 +407,49 @@ class TcpDebugSession extends dap.DebugSession {
         return frame
     }
 
-    private finish (response: DebugProtocol.Response): void {
+    private finish (response: DebugProtocol.Response, stopSubmitted?: boolean): void {
         if (this.ended || response.seq !== 0) return
+        if (stopSubmitted === false) {
+            this.sendEvent(new dap.OutputEvent('MATLAB debug session detached. No MATLAB Stop command was sent.\n', 'important'))
+        }
         this.reply(response)
         if (this.configured && response.command === 'terminate') this.sendEvent(new dap.TerminatedEvent())
         this.close()
+    }
+
+    refreshBreakpoints (invalidate = false): void {
+        if (invalidate) this.breakpointRefreshPending = true
+        if (!this.configured || this.ended || !this.breakpointRefreshPending || this.breakpointRefreshQueued ||
+            !this.server.hasBreakpointPrompt) return
+        this.breakpointRefreshQueued = true
+        this.queue = this.queue.then(async () => {
+            this.breakpointRefreshQueued = false
+            if (!this.configured || this.ended || !this.server.hasBreakpointPrompt) return
+            this.breakpointRefreshPending = false
+            this.breakpointTarget = { pause: this.server.pause }
+            const timer = setTimeout(() => this.close(), requestTimeout)
+            try {
+                const changed = await this.server.updateBreakpoints(async () => await this.breakpoints.refresh())
+                this.checkTarget()
+                for (const breakpoint of changed) this.sendEvent(new dap.BreakpointEvent('changed', breakpoint))
+            } catch {
+                // Retry at the next debugger stop, idle prompt, or native breakpoint event.
+                this.breakpointRefreshPending = true
+            } finally {
+                clearTimeout(timer)
+                this.breakpointTarget = undefined
+            }
+        })
     }
 
     stopped (pause: number): void {
         if (!this.configured || this.pause === pause) return
         this.pause = pause
         this.frames.clear()
+        if (!this.continuePending) this.sendStopped()
+    }
+
+    private sendStopped (): void {
         const event: DebugProtocol.StoppedEvent = new dap.StoppedEvent('breakpoint', threadId)
         event.body.allThreadsStopped = true
         this.sendEvent(event)
@@ -401,7 +478,6 @@ class TcpDebugSession extends dap.DebugSession {
 
     close (): void {
         if (this.ended) return
-        const wasAttached = this.state === 'attached' || this.configured
         if (this.socket.writable && !this.socket.destroyed) {
             for (const response of this.outstanding) this.fail(response, 'The debug adapter disconnected.')
         }
@@ -417,28 +493,13 @@ class TcpDebugSession extends dap.DebugSession {
             this.socket.resume()
             this.socket.end()
         }
-        const cleanup = (): void => {
-            if (wasAttached && this.breakpoints.hasOwnedBreakpoints) {
-                this.server.deferBreakpointCleanup({
-                    generation: this.generation,
-                    run: async signal => {
-                        this.cleanupSignal = signal
-                        try {
-                            await this.breakpoints.clear()
-                        } finally {
-                            this.cleanupSignal = undefined
-                        }
-                    }
-                })
-            }
-        }
-        // stackTrace only reads the paused stack. Late results are dropped, so a missing
-        // reply can neither occupy the client slot nor delay breakpoint cleanup.
+        this.trace(`close activeRequest=${this.activeRequest ?? '-'}`)
+        // Keep unconfirmed MATLAB mutations fenced off from a replacement client.
+        // Read-only stackTrace results are discarded without waiting for them.
         const needsDrain = this.activeRequest !== undefined &&
             ['setBreakpoints', 'variables', 'continue', 'next', 'stepIn', 'stepOut', 'terminate', 'disconnect'].includes(this.activeRequest)
-        if (needsDrain) this.server.recover(this, this.generation, this.queue, cleanup)
+        if (needsDrain) this.server.recover(this, this.generation, this.queue)
         this.server.release(this)
-        if (!needsDrain) cleanup()
     }
 }
 
@@ -453,8 +514,6 @@ export default class TcpDebugServer {
     private stopped?: number
     private idle = false
     private prompt?: PromptState
-    private readonly deferredCleanup: BreakpointCleanup[] = []
-    private cleanupTask?: { settled: Promise<void>, abort: AbortController }
     private candidate?: { token: RunFileExecutionToken, owner: TcpDebugSession }
     private run?: { token: RunFileExecutionToken, owner: TcpDebugSession }
     private readonly removeRunListener: () => void
@@ -468,11 +527,15 @@ export default class TcpDebugServer {
         readonly log: (message: string) => void
     ) {
         this.token = Buffer.from(options.token)
+        this.tracing = options.trace === true
         mvm.on(IMVM.Events.stateChange, this.onMatlabState)
         mvm.on(IMVM.Events.promptChange, this.onPrompt)
         services.on(DebugServices.Events.DBStop, this.onStop)
         services.on(DebugServices.Events.DBCont, this.onContinue)
         services.on(DebugServices.Events.DBExit, this.onExit)
+        services.on(DebugServices.Events.BreakpointAdded, this.onBreakpointChange)
+        services.on(DebugServices.Events.BreakpointRemoved, this.onBreakpointChange)
+        services.on(DebugServices.Events.BreakpointsCleared, this.onBreakpointChange)
         this.removeRunListener = runFile.onRunFileExecution({
             accepted: token => {
                 if (this.session?.configured === true) this.candidate = { token, owner: this.session }
@@ -482,8 +545,10 @@ export default class TcpDebugServer {
                 const candidate = this.candidate
                 this.candidate = undefined
                 if (candidate?.token === token && candidate.owner === this.session && candidate.owner.configured) this.run = candidate
+                this.trace(`Run File submitted, attached owner=${String(this.run?.token === token)}`)
             },
             settled: token => {
+                this.trace('Run File settled')
                 if (this.candidate?.token === token) this.candidate = undefined
                 if (this.run?.token === token) this.run = undefined
             }
@@ -496,6 +561,13 @@ export default class TcpDebugServer {
     }
 
     private readonly token: Buffer
+    private readonly tracing: boolean
+    private traceSequence = 0
+    private nextSessionId = 1
+
+    trace (message: string): void {
+        if (this.tracing) this.log(`MATLAB DAP trace: order=${++this.traceSequence} ${message}`)
+    }
 
     get pause (): number | undefined {
         return this.stopped
@@ -509,10 +581,13 @@ export default class TcpDebugServer {
 
     private accept (socket: Socket): void {
         if (this.disposed || this.session !== undefined) {
+            this.trace('reject TCP connection because the DAP slot is unavailable')
             socket.destroy()
             return
         }
-        this.session = new TcpDebugSession(socket, this.services, this, this.generation)
+        const sessionId = this.nextSessionId++
+        this.trace(`session=${sessionId} accept TCP connection generation=${this.generation}`)
+        this.session = new TcpDebugSession(socket, this.services, this, this.generation, sessionId)
     }
 
     isCurrent (session: TcpDebugSession, generation: number): boolean {
@@ -531,14 +606,14 @@ export default class TcpDebugServer {
         return this.recovering === session && this.hasGeneration(generation)
     }
 
-    recover (session: TcpDebugSession, generation: number, work: Promise<void>, cleanup: () => void): void {
+    recover (session: TcpDebugSession, generation: number, work: Promise<void>): void {
         if (!this.hasGeneration(generation) || this.recovering !== undefined) return
         this.recovering = session
+        this.trace('waiting for an earlier debug command')
         void work.then(() => {
             if (!this.isRecovering(session, generation)) return
             this.recovering = undefined
-            cleanup()
-            this.startBreakpointCleanup()
+            this.trace('earlier debug command settled')
         })
     }
 
@@ -547,60 +622,22 @@ export default class TcpDebugServer {
         this.terminatingSessions.delete(session)
     }
 
-    private get canEditBreakpoints (): boolean {
+    get hasBreakpointPrompt (): boolean {
         return this.idle || this.stopped !== undefined
     }
 
     checkBreakpointPrompt (): void {
-        if (!this.canEditBreakpoints) throw new Error('Wait for MATLAB to become idle or pause before editing breakpoints.')
+        if (!this.idle && this.stopped === undefined) throw new Error('Wait for MATLAB to become idle or pause before reading breakpoints.')
     }
 
     async updateBreakpoints<T> (run: () => Promise<T>): Promise<T> {
         this.checkBreakpointPrompt()
-        while (this.cleanupTask !== undefined) {
-            await this.cleanupTask.settled
-            this.checkBreakpointPrompt()
-        }
         const signal = this.matlabLifetime.signal
         return await this.runFile.trackCommand(async () => await new Promise<T>((resolve, reject) => {
             const cancel = (): void => reject(signal.reason)
             signal.addEventListener('abort', cancel, { once: true })
             void run().then(resolve, reject).finally(() => signal.removeEventListener('abort', cancel))
         }), false)
-    }
-
-    deferBreakpointCleanup (cleanup: BreakpointCleanup): void {
-        if (!this.hasGeneration(cleanup.generation)) return
-        this.deferredCleanup.push(cleanup)
-        this.startBreakpointCleanup()
-    }
-
-    private startBreakpointCleanup (): void {
-        if (!this.canEditBreakpoints || this.cleanupTask !== undefined || this.hasPendingRecovery) return
-        const cleanup = this.deferredCleanup.shift()
-        if (cleanup === undefined || !this.hasGeneration(cleanup.generation)) return
-        const abort = new AbortController()
-        const timer = setTimeout(() => abort.abort(new Error('Breakpoint cleanup did not complete in time.')), requestTimeout)
-        const work = Promise.resolve().then(async () => {
-            await this.runFile.trackCommand(async () => await Promise.race([
-                new Promise<never>((_resolve, reject) => {
-                    if (abort.signal.aborted) reject(abort.signal.reason)
-                    else abort.signal.addEventListener('abort', () => reject(abort.signal.reason), { once: true })
-                }),
-                cleanup.run(abort.signal)
-            ]), false)
-        })
-        const settled = work.catch(() => {
-            if (!this.hasGeneration(cleanup.generation)) return
-            if (this.canEditBreakpoints || abort.signal.aborted) this.log('Could not confirm removal of MATLAB DAP breakpoints.')
-            else this.deferredCleanup.unshift(cleanup)
-        }).finally(() => {
-            clearTimeout(timer)
-            if (this.cleanupTask?.abort !== abort) return
-            this.cleanupTask = undefined
-            this.startBreakpointCleanup()
-        })
-        this.cleanupTask = { settled, abort }
     }
 
     replayPause (session: TcpDebugSession, adopt: boolean): void {
@@ -624,56 +661,81 @@ export default class TcpDebugServer {
         return !this.idle && this.stopped === undefined && this.prompt !== PromptState.DEBUG
     }
 
-    interruptOwnedRun (session: TcpDebugSession, token?: RunFileExecutionToken): void {
-        if (token === undefined || this.ownedRun(session) !== token || !this.mvm.isReady()) return
+    interruptOwnedRun (session: TcpDebugSession, token?: RunFileExecutionToken): boolean {
+        if (token === undefined || this.ownedRun(session) !== token || !this.mvm.isReady()) return false
         if (!this.isRunningDebuggee() || !this.runFile.interruptRunFile(token)) {
             throw new Error('MATLAB could not confirm the Run File execution is interruptible. Try Stop again after the next debug prompt update.')
         }
+        return true
     }
 
-    async stopOwnedRun (session: TcpDebugSession, target: RequestTarget): Promise<void> {
+    async stopOwnedRun (session: TcpDebugSession, target: RequestTarget): Promise<boolean> {
         const token = target.run
-        if (token === undefined || this.ownedRun(session) !== token || !this.mvm.isReady()) return
+        if (token === undefined || this.ownedRun(session) !== token || !this.mvm.isReady()) return false
         if (target.pause !== this.stopped) throw new Error('The MATLAB pause has changed since Stop was requested.')
-        if (this.stopped === undefined) {
-            this.interruptOwnedRun(session, token)
-        } else {
-            if (!this.runFile.claimRunFileStop(token)) throw new Error('The paused MATLAB execution could not be stopped.')
-            const result: unknown = await this.mvm.eval("if system_dependent('IsDebugMode')==1, dbquit; end")
-            if (typeof result === 'object' && result !== null && 'error' in result) {
-                this.runFile.releaseRunFileStop(token)
-                throw new Error('MATLAB rejected the request to stop debugging.')
-            }
+        if (this.stopped === undefined) return this.interruptOwnedRun(session, token)
+        if (!this.runFile.claimRunFileStop(token)) return false
+        this.trace('submit MATLAB dbquit')
+        let result: unknown
+        try {
+            result = await this.mvm.eval("if system_dependent('IsDebugMode')==1, dbquit; end")
+        } catch {
+            // Eval can reject after dispatch. Keep the claim until this Run settles or MATLAB disconnects.
+            throw new Error('MATLAB did not confirm whether Stop took effect. Check the current execution in MATLAB.')
         }
+        if (typeof result === 'object' && result !== null && 'error' in result) {
+            this.runFile.releaseRunFileStop(token)
+            throw new Error('MATLAB rejected the request to stop debugging.')
+        }
+        return true
     }
 
-    private readonly onStop = (): void => {
-        if (!this.mvm.isReady() || this.stopped !== undefined) return
+    private readonly onBreakpointChange = (): void => {
+        this.session?.refreshBreakpoints(true)
+    }
+
+    private readonly onStop = (_file?: string, line?: number): void => {
+        this.enterPause('DBStop', line)
+    }
+
+    private enterPause (source: 'DBStop' | 'DBExit', line?: number): void {
+        if (!this.mvm.isReady() || this.stopped !== undefined) {
+            this.trace(`source=${source} line=${line ?? '-'} ignored pause=${this.stopped ?? '-'}`)
+            return
+        }
         this.idle = false
         this.stopped = ++this.pauseSequence
-        this.startBreakpointCleanup()
+        this.trace(`source=${source} line=${line ?? '-'} enter pause=${this.stopped}`)
         this.session?.stopped(this.stopped)
+        this.session?.refreshBreakpoints()
     }
 
     private readonly onContinue = (): void => {
+        this.leavePause('DBCont')
+    }
+
+    private leavePause (source: 'DBCont' | 'DBExit' | 'READY'): void {
+        this.trace(`source=${source} leave pause=${this.stopped ?? '-'}`)
         this.stopped = undefined
         this.session?.continued()
     }
 
     private readonly onExit = (debuggerStillActive: boolean): void => {
+        this.trace(`source=DBExit debuggerStillActive=${String(debuggerStillActive)} previousPause=${this.stopped ?? '-'}`)
         if (debuggerStillActive) {
             this.stopped = undefined
-            this.onStop()
-        } else this.onContinue()
+            this.enterPause('DBExit')
+        } else this.leavePause('DBExit')
     }
 
     private readonly onPrompt = (state: PromptState, idle: boolean): void => {
+        this.trace(`source=prompt state=${state} idle=${String(idle)} previousPause=${this.stopped ?? '-'}`)
         this.prompt = state
         this.idle = state === PromptState.READY && idle
         if (this.idle) {
             this.run = undefined
-            this.onContinue()
-            this.startBreakpointCleanup()
+            this.leavePause('READY')
+            this.session?.refreshBreakpoints()
         }
     }
 
@@ -688,9 +750,6 @@ export default class TcpDebugServer {
         this.prompt = undefined
         this.candidate = undefined
         this.run = undefined
-        this.deferredCleanup.length = 0
-        this.cleanupTask?.abort.abort()
-        this.cleanupTask = undefined
         const session = this.session
         if (session !== undefined) {
             this.session = undefined
@@ -704,14 +763,15 @@ export default class TcpDebugServer {
         this.disposed = true
         this.recovering = undefined
         this.matlabLifetime.abort(new Error('The MATLAB DAP server closed.'))
-        this.deferredCleanup.length = 0
-        this.cleanupTask?.abort.abort()
         this.removeRunListener()
         this.mvm.off(IMVM.Events.stateChange, this.onMatlabState)
         this.mvm.off(IMVM.Events.promptChange, this.onPrompt)
         this.services.off(DebugServices.Events.DBStop, this.onStop)
         this.services.off(DebugServices.Events.DBCont, this.onContinue)
         this.services.off(DebugServices.Events.DBExit, this.onExit)
+        this.services.off(DebugServices.Events.BreakpointAdded, this.onBreakpointChange)
+        this.services.off(DebugServices.Events.BreakpointRemoved, this.onBreakpointChange)
+        this.services.off(DebugServices.Events.BreakpointsCleared, this.onBreakpointChange)
         this.session?.lostMatlab(false)
         for (const session of this.terminatingSessions) session.close()
         this.listener.close()

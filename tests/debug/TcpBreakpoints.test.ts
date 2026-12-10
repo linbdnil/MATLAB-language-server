@@ -10,7 +10,6 @@ interface Point { file: string, line: number, anonymous: number, condition: stri
 function fixture (...initial: Point[]) {
     const state = initial.slice()
     const added: Array<{ file: string, line: number, condition: string }> = []
-    const removed: Array<{ file: string, line: number, anonymous: number }> = []
     let active = true
     let placement = (line: number): Partial<Point> => ({ line })
     let afterSet = (): void => {}
@@ -37,23 +36,21 @@ function fixture (...initial: Point[]) {
             assert.deepEqual(args, ['base', "builtin('jsonencode',builtin('dbstatus','-completenames'))"])
             return mda(JSON.stringify(status()))
         },
-        setBreakpoint: async (file: string, line: number, condition = '') => {
+        setBreakpoint: async (file: string, line: number, condition = '', anonymous = 0) => {
             added.push({ file, line, condition })
-            const point = { file, line, anonymous: 0, condition, ...placement(line) }
+            const point = { file, line, anonymous, condition, ...placement(line) }
             const previous = state.findIndex(old => old.file === point.file && old.line === point.line && old.anonymous === point.anonymous)
             if (previous === -1) state.push(point)
             else state[previous] = point
             afterSet()
         },
-        clearBreakpoint: async (file: string, line: number, condition?: string, anonymous = 0) => {
-            assert.equal(condition, undefined)
-            removed.push({ file, line, anonymous })
+        clearBreakpoint: async (file, line, _condition, anonymous) => {
             const index = state.findIndex(point => point.file === file && point.line === line && point.anonymous === anonymous)
-            if (index >= 0) state.splice(index, 1)
+            if (index !== -1) state.splice(index, 1)
         }
     }, () => { if (!active) throw new Error('stale MATLAB connection') })
     return {
-        manager, added, removed, state,
+        manager, added, state,
         set: async (...breakpoints: DebugProtocol.SourceBreakpoint[]) => await manager.set({ source, breakpoints }),
         placeAt: (next: typeof placement) => { placement = next },
         reply: (next: typeof status) => { status = next },
@@ -62,38 +59,39 @@ function fixture (...initial: Point[]) {
     }
 }
 
-describe('TCP MATLAB breakpoint ownership', () => {
-    it('returns the actual resolved line and a stable ID, then clears the exact anonymous breakpoint', async () => {
+describe('TCP MATLAB native breakpoints', () => {
+    it('returns the actual resolved line and a stable ID without changing the original condition', async () => {
         const h = fixture()
         h.placeAt(line => ({ line: line + 2, anonymous: 2 }))
-        const [first] = await h.set({ line: 5, condition: 'x > 1' })
+        const condition = '  x > 1  '
+        const [first] = await h.set({ line: 5, condition })
         assert.equal(first.verified, true)
         assert.equal(first.line, 7)
         assert.equal(first.source?.path, canonical)
         assert.ok(typeof first.id === 'number')
-        assert.match(h.added[0].condition, /\) && \(x > 1\)$/)
-        assert.deepEqual(await h.set({ line: 5, condition: 'x > 1' }), [first])
+        assert.equal(h.added[0].condition, condition)
+        assert.deepEqual(await h.set({ line: 5, condition }), [first])
         assert.equal(h.added.length, 1)
-        await h.manager.clear()
-        assert.deepEqual(h.removed, [{ file: canonical, line: 7, anonymous: 2 }])
+        assert.deepEqual(await h.set(), [])
+        assert.deepEqual(h.state, [])
     })
 
-    it('reuses a matching external breakpoint and refuses writes that could collide', async () => {
+    it('adds earlier breakpoints and edits mapped native breakpoints without touching unrelated locations', async () => {
         const external = { file: canonical, line: 7, anonymous: 0, condition: 'x == 1' }
-        const h = fixture(external)
+        const untouched = { ...external, line: 11 }
+        const h = fixture(external, untouched)
         const [matching] = await h.set({ line: 7, condition: 'x == 1' })
         assert.equal(matching.verified, true)
         const [earlier, conflicting] = await h.set({ line: 5 }, { line: 7, condition: 'x == 2' })
-        assert.equal(earlier.verified, false)
-        assert.equal(conflicting.verified, false)
-        assert.match(earlier.message ?? '', /could be overwritten/)
-        assert.deepEqual(h.added, [])
-        await h.manager.clear()
-        assert.deepEqual(h.removed, [])
-        assert.deepEqual(h.state, [external])
+        assert.equal(earlier.verified, true)
+        assert.equal(conflicting.verified, true)
+        assert.equal(h.state[0].condition, 'x == 2')
+        assert.equal(h.state[2].line, 5)
+        await h.set()
+        assert.deepEqual(h.state, [untouched])
     })
 
-    it('shares a verified exact location and keeps it until the last request is removed', async () => {
+    it('clears a native ordinary breakpoint only after its final mapping is removed', async () => {
         const h = fixture()
         h.placeAt(() => ({ line: 5 }))
         const [exact, relocated, uncertain] = await h.set({ line: 5 }, { line: 3 }, { line: 4 })
@@ -101,25 +99,56 @@ describe('TCP MATLAB breakpoint ownership', () => {
         assert.equal(relocated.verified, true)
         assert.equal(relocated.line, 5)
         assert.equal(uncertain.verified, false)
-        assert.equal(h.added.length, 1)
+        assert.equal(h.added.length, 2)
+        assert.equal(h.added[0].condition, '')
         await h.set({ line: 5 })
-        assert.deepEqual(h.removed, [])
+        assert.equal(h.state.length, 1)
         await h.set()
-        assert.deepEqual(h.removed, [{ file: canonical, line: 5, anonymous: 0 }])
+        assert.deepEqual(h.state, [])
     })
 
-    it('preserves an independently edited breakpoint and refuses ambiguous cleanup', async () => {
+    it('maps a relocated write that updates an existing native condition', async () => {
+        const current = { file: canonical, line: 7, anonymous: 2, condition: 'x == 1' }
+        const h = fixture(current)
+        h.placeAt(() => ({ line: 7, anonymous: 2 }))
+        const [relocated] = await h.set({ line: 5, condition: 'x == 2' })
+        assert.equal(relocated.verified, true)
+        assert.equal(relocated.line, 7)
+        assert.equal(h.state[0].condition, 'x == 2')
+        await h.set()
+        assert.deepEqual(h.state, [])
+    })
+
+    it('does not overwrite or recreate a breakpoint edited or removed in MATLAB', async () => {
         const h = fixture()
         await h.set({ line: 3 })
         h.state[0].condition = 'x < 2'
-        await h.manager.clear()
-        assert.deepEqual(h.removed, [])
+        assert.equal((await h.set({ line: 3 }))[0].verified, false)
         assert.equal(h.state[0].condition, 'x < 2')
+        h.state.pop()
+        assert.equal((await h.set({ line: 3 }))[0].verified, false)
+        assert.equal(h.added.length, 1)
+    })
 
-        await h.set({ line: 8 })
-        h.state.push({ ...h.state[1] })
-        await assert.rejects(h.manager.clear(), /multiple locations/)
-        assert.deepEqual(h.removed, [])
+    it('merges initial requests and applies saved source relocation as a change in the effective list', async () => {
+        const old = { file: canonical, line: 7, anonymous: 0, condition: "builtin('strcmp','old-marker','old-marker')" }
+        const h = fixture(old)
+        const first = await h.set({ line: 8 }, { line: 7, condition: 'x == 3' })
+        assert.deepEqual(first.map(bp => bp.verified), [true, true])
+        const saved = await h.manager.set({ source, sourceModified: true, breakpoints: [{ line: 9 }, { line: 7, condition: 'x == 3' }] })
+        assert.deepEqual(saved.map(bp => bp.verified), [true, true])
+        assert.deepEqual(h.state.map(point => [point.line, point.condition]), [[7, 'x == 3'], [9, '']])
+    })
+
+    it('reports verification changes for mapped breakpoints without rewriting desktop edits', async () => {
+        const h = fixture()
+        const [first] = await h.set({ line: 5, condition: 'x == 1' })
+        h.state[0].condition = 'x == 2'
+        assert.deepEqual((await h.manager.refresh()).map(bp => [bp.id, bp.verified]), [[first.id, false]])
+        assert.deepEqual(await h.manager.refresh(), [])
+        h.state[0].condition = 'x == 1'
+        assert.deepEqual((await h.manager.refresh()).map(bp => [bp.id, bp.verified]), [[first.id, true]])
+        assert.equal(h.added.length, 1)
     })
 
     it('rejects malformed breakpoint status before writing and rechecks the connection after a write', async () => {
@@ -132,7 +161,6 @@ describe('TCP MATLAB breakpoint ownership', () => {
         stale.afterSet(() => { stale.connected(false) })
         await assert.rejects(stale.set({ line: 3 }, { line: 4 }), /stale MATLAB connection/)
         assert.equal(stale.added.length, 1)
-        await assert.rejects(stale.manager.clear(), /stale MATLAB connection/)
-        assert.deepEqual(stale.removed, [])
+        assert.equal(stale.state.length, 1)
     })
 })

@@ -142,7 +142,8 @@ export default class ExecutionCodeActionProvider {
         private readonly enabled = async (refresh = false): Promise<boolean> =>
             await ConfigurationManager.isExecutionCodeActionsEnabled(refresh),
         private readonly getSections: (document: TextDocument) => readonly Range[] | undefined = () => undefined,
-        private readonly feedback?: ExecutionFeedback) {
+        private readonly feedback?: ExecutionFeedback,
+        private readonly traceRunFile?: (message: string) => void) {
         mvm.on(IMVM.Events.stateChange, (state: MatlabMVMConnectionState) => {
             this.connected = state === MatlabMVMConnectionState.CONNECTED
             this.idle = false
@@ -393,9 +394,14 @@ export default class ExecutionCodeActionProvider {
                         if (this.pendingCommands > 0 || this.commandSequence !== sequence || !this.idle) refused('MATLAB activity changed while preparing Run File.')
                     }
                     check()
+                    let traceOrder = 0
+                    const writeTrace = this.traceRunFile
+                    const trace = writeTrace === undefined
+                        ? undefined
+                        : (message: string): void => writeTrace(`run=${execution.id} order=${++traceOrder} ${message}`)
                     const matlabCommand = await prepareRunFile(this.mvm, target, saved.text, check, async () => {
                         if (!await this.enabled(true)) refused('MATLAB execution Code Actions are disabled.')
-                    })
+                    }, trace)
                     check()
                     run = async () => await this.mvm.eval(matlabCommand, true)
                 }

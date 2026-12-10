@@ -17,9 +17,11 @@ class Matlab extends EventEmitter {
     frame = 1
     evals: string[] = []
     failQuit = false
+    rejectQuit = false
     quitWait?: Promise<void>
     variablesWait?: Promise<void>
     stackWait?: Promise<void>
+    breakpointWait?: Promise<void>
     breakpointStatus = [] as Array<{ file: string, line: number, expression: string, anonymous: number }>
 
     isReady (): boolean { return this.ready }
@@ -29,6 +31,7 @@ class Matlab extends EventEmitter {
         if (command.includes('dbquit')) {
             this.emit('quit-requested')
             await this.quitWait
+            if (this.rejectQuit) throw new Error('Transport did not confirm the request')
             if (this.failQuit) return { error: { msg: 'Test rejection' } }
         }
     }
@@ -59,13 +62,15 @@ class Matlab extends EventEmitter {
         }
     }
 
-    async setBreakpoint (file: string, line: number, expression: string): Promise<void> {
+    async setBreakpoint (file: string, line: number, expression = ''): Promise<void> {
+        this.emit('set-breakpoint')
+        await this.breakpointWait
         this.breakpointStatus.push({ file, line, expression, anonymous: 0 })
     }
 
-    async clearBreakpoint (_file: string, line: number): Promise<void> {
-        this.breakpointStatus = this.breakpointStatus.filter(entry => entry.line !== line)
-        this.emit('clear-breakpoint')
+    async clearBreakpoint (file: string, line: number, _condition?: string, anonymous = 0): Promise<void> {
+        this.breakpointStatus = this.breakpointStatus.filter(point =>
+            !(point.file === file && point.line === line && point.anonymous === anonymous))
     }
     pauseInDebugger (): void {}
     interrupt (): void { throw new Error('Stop must use the Run File token.') }
@@ -169,6 +174,7 @@ describe('Standalone TCP DAP', () => {
     let server: TcpDebugServer
     let port: number
     let clients: Socket[]
+    let logs: string[]
 
     async function connect (): Promise<Client> {
         const peer = once(server['listener'], 'connection')
@@ -182,9 +188,11 @@ describe('Standalone TCP DAP', () => {
         matlab = new Matlab()
         runs = new Runs()
         clients = []
+        logs = []
         port = await new Promise(resolve => {
             const mvm = matlab as unknown as IMVM & { isReady: () => boolean }
-            server = new TcpDebugServer({ port: 0, token }, mvm, new DebugServices(mvm), runs, line => {
+            server = new TcpDebugServer({ port: 0, token, trace: true }, mvm, new DebugServices(mvm), runs, line => {
+                logs.push(line)
                 const port = line.match(/listening on 127\.0\.0\.1:(\d+)/)?.[1]
                 if (port !== undefined) resolve(Number(port))
             })
@@ -195,6 +203,73 @@ describe('Standalone TCP DAP', () => {
     afterEach(() => {
         for (const socket of clients) socket.destroy()
         server.dispose()
+    })
+
+    it('sends the Continue response before an already observed pause', async () => {
+        const client = await connect()
+        await client.attach()
+        runs.submit()
+        matlab.stop()
+        await client.event('stopped')
+        const evalCommand = matlab.eval.bind(matlab)
+        matlab.eval = async command => {
+            const result = await evalCommand(command)
+            matlab.continue()
+            matlab.stop()
+            return result
+        }
+
+        const response = await client.request('continue', { threadId: 0 })
+        const continued = await client.event('continued')
+        const stopped = await client.event('stopped', 2)
+        assert.equal(response.success, true)
+        assert.ok(continued.seq < response.seq && response.seq < stopped.seq)
+        const wire = logs.filter(line => /tx dapSeq=\d+ (event command=continued|event command=stopped|response command=continue)/.test(line))
+        assert.deepEqual(wire.slice(-3).map(line => Number(line.match(/dapSeq=(\d+)/)?.[1])),
+            [continued.seq, response.seq, stopped.seq])
+        const orders = wire.map(line => Number(line.match(/order=(\d+)/)?.[1]))
+        assert.ok(orders.every((order, index) => index === 0 || order > orders[index - 1]))
+        assert.match(wire[wire.length - 1], /session=1 pause=2 .*event command=stopped/)
+        assert.ok(logs.some(line => line.includes('source=DBCont leave pause=1')))
+        assert.ok(logs.every(line => !line.includes(token)))
+    })
+
+    it('does not send a deferred pause that ends before Continue responds', async () => {
+        const client = await connect()
+        await client.attach()
+        const run = runs.submit()
+        matlab.stop()
+        await client.event('stopped')
+        matlab.eval = async () => {
+            matlab.continue()
+            matlab.stop()
+            matlab.continue()
+            runs.settle(run)
+            matlab.emit(IMVM.Events.promptChange, PromptState.READY, true)
+        }
+
+        assert.equal((await client.request('continue', { threadId: 0 })).success, true)
+        assert.equal((await client.request('threads')).success, true)
+        assert.equal(client.received.filter(event => event.event === 'stopped').length, 1)
+        assert.ok(client.received.every(event => event.event !== 'terminated'))
+    })
+
+    it('publishes a still-valid pause after a failed Continue response', async () => {
+        const client = await connect()
+        await client.attach()
+        runs.submit()
+        matlab.stop()
+        await client.event('stopped')
+        matlab.eval = async () => {
+            matlab.continue()
+            matlab.stop()
+            return { error: { msg: 'Test rejection' } }
+        }
+
+        const response = await client.request('continue', { threadId: 0 })
+        assert.equal(response.success, false)
+        assert.ok(response.seq < (await client.event('stopped', 2)).seq)
+        assert.equal((await client.request('stackTrace', { threadId: 0 })).success, true)
     })
 
     it('requires explicit stdio opt-in and an attachment token', async () => {
@@ -427,6 +502,91 @@ describe('Standalone TCP DAP', () => {
         assert.deepEqual(matlab.evals.map(command => command.match(/, (.*); end/)?.[1]), ['dbquit', 'dbcont', 'dbquit'])
     })
 
+    it('keeps a rejected eval claim on the original Run when the Stop outcome is unknown', async () => {
+        const client = await connect()
+        await client.attach()
+        const run = runs.submit()
+        matlab.stop()
+        await client.event('stopped')
+        matlab.rejectQuit = true
+        const stop = await client.request('terminate')
+        assert.equal(stop.success, false)
+        assert.match(stop.message ?? '', /did not confirm whether Stop took effect/)
+        assert.equal(runs.claimed, true)
+        assert.equal(matlab.evals.length, 1)
+        assert.equal((await client.request('continue', { threadId: 0 })).success, true)
+        matlab.continue()
+        runs.settle(run)
+        runs.submit()
+        matlab.stop()
+        await client.event('stopped', 2)
+        matlab.rejectQuit = false
+        assert.equal((await client.request('terminate')).success, true)
+        await client.event('terminated')
+        assert.deepEqual(matlab.evals.map(command => command.match(/, (.*); end/)?.[1]), ['dbquit', 'dbcont', 'dbquit'])
+    })
+
+    for (const mode of ['paused', 'running']) {
+        it(`detaches with a notice on Stop without owning the ${mode} MATLAB execution`, async () => {
+            // The execution was already submitted when this client attached.
+            const externalRun = runs.submit()
+            const client = await connect()
+            await client.attach()
+            if (mode === 'paused') {
+                matlab.stop()
+                await client.event('stopped')
+            } else matlab.emit(IMVM.Events.promptChange, PromptState.BUSY, false)
+
+            const closed = once(client.socket, 'close')
+            assert.equal((await client.request('terminate')).success, true)
+            const notice = await client.event('output') as DebugProtocol.OutputEvent
+            assert.match(notice.body.output, /No MATLAB Stop command was sent/)
+            await client.event('terminated')
+            await closed
+            assert.equal(runs.active, externalRun)
+            assert.equal(runs.interrupted, 0)
+            assert.deepEqual(matlab.evals, [])
+        })
+    }
+
+    it('detaches on an unavailable paused Stop claim and accepts a fresh Attach after MATLAB stops', async () => {
+        const original = await connect()
+        await original.attach()
+        const run = runs.submit()
+        matlab.stop()
+        await original.event('stopped')
+        runs.claimed = true
+        const closed = once(original.socket, 'close')
+        assert.equal((await original.request('terminate')).success, true)
+        const notice = await original.event('output') as DebugProtocol.OutputEvent
+        assert.match(notice.body.output, /No MATLAB Stop command was sent/)
+        await original.event('terminated')
+        await closed
+        assert.deepEqual(matlab.evals, [])
+        assert.equal(runs.active, run)
+        runs.settle(run)
+        matlab.emit(IMVM.Events.promptChange, PromptState.READY, true)
+        const replacement = await connect()
+        await replacement.attach()
+        assert.equal((await replacement.request('threads')).success, true)
+    })
+
+    it('keeps the Run File token from Continue through the next pause', async () => {
+        const client = await connect()
+        await client.attach()
+        runs.submit()
+        matlab.stop()
+        await client.event('stopped')
+        assert.equal((await client.request('continue', { threadId: 0 })).success, true)
+        matlab.continue()
+        matlab.emit(IMVM.Events.promptChange, PromptState.BUSY, false)
+        await client.event('continued')
+        matlab.stop()
+        await client.event('stopped', 2)
+        assert.equal((await client.request('next', { threadId: 0 })).success, true)
+        assert.deepEqual(matlab.evals.map(command => command.match(/, (.*); end/)?.[1]), ['dbcont', 'dbstep'])
+    })
+
     it('keeps the attachment when Stop lands between DBCont and the running prompt', async () => {
         const client = await connect()
         await client.attach()
@@ -501,25 +661,69 @@ describe('Standalone TCP DAP', () => {
         assert.equal(matlab.frame, 1)
     })
 
-    it('opens a new attachment while waiting for a safe breakpoint cleanup prompt', async () => {
+    it('synchronizes paused and initial lists, and preserves breakpoints on Detach and LS disposal', async () => {
         const client = await connect()
         await client.attach()
         const source = { path: path.resolve('fixture.m') }
-        const { body } = await client.request('setBreakpoints', { source, sourceModified: true, breakpoints: [{ line: 4 }] })
+        const { body } = await client.request('setBreakpoints', { source, breakpoints: [{ line: 4 }] })
         assert.equal(body.breakpoints[0].verified, true)
-        runs.submit()
-        matlab.emit(IMVM.Events.promptChange, PromptState.BUSY, false)
+        matlab.stop()
+        const temporary = await client.request('setBreakpoints', { source, breakpoints: [{ line: 4 }, { line: 9 }] })
+        assert.deepEqual(temporary.body.breakpoints.map((bp: DebugProtocol.Breakpoint) => bp.verified), [true, true])
+        assert.deepEqual((await client.request('setBreakpoints', { source, breakpoints: [] })).body.breakpoints, [])
+        assert.deepEqual(matlab.breakpointStatus, [])
+        await client.request('setBreakpoints', { source, breakpoints: [{ line: 4 }] })
         const detached = once(client.socket, 'close')
         assert.equal((await client.request('disconnect')).success, true)
         await detached
         const replacement = await connect()
+        await replacement.attach(false)
+        const initial = await replacement.request('setBreakpoints', { source, breakpoints: [{ line: 4 }, { line: 10 }] })
+        assert.deepEqual(initial.body.breakpoints.map((bp: DebugProtocol.Breakpoint) => bp.verified), [true, true])
+        server.dispose()
+        assert.deepEqual(matlab.breakpointStatus.map(point => point.line), [4, 10])
+    })
+
+    it('publishes changed verification when MATLAB removes a mapped breakpoint', async () => {
+        const client = await connect()
+        await client.attach()
+        const source = { path: path.resolve('fixture.m') }
+        const placed = await client.request('setBreakpoints', { source, breakpoints: [{ line: 4 }] })
+        const id = placed.body.breakpoints[0].id
+        matlab.breakpointStatus = []
+        matlab.emit('DeleteAllBreakpointsEvent')
+        const event = await client.event('breakpoint') as DebugProtocol.BreakpointEvent
+        assert.equal(event.body.reason, 'changed')
+        assert.equal(event.body.breakpoint.id, id)
+        assert.equal(event.body.breakpoint.verified, false)
+        const repeated = await client.request('setBreakpoints', { source, breakpoints: [{ line: 4 }] })
+        assert.equal(repeated.body.breakpoints[0].verified, false)
+        assert.deepEqual(matlab.breakpointStatus, [])
+    })
+
+    it('fences a pending breakpoint write after Detach until the original write settles', async () => {
+        const client = await connect()
+        await client.attach()
+        const pending = createResolvablePromise<void>()
+        matlab.breakpointWait = pending
+        const source = { path: path.resolve('fixture.m') }
+        const sent = once(matlab, 'set-breakpoint')
+        const write = client.request('setBreakpoints', { source, breakpoints: [{ line: 4 }] })
+        await sent
+        const closed = once(client.socket, 'close')
+        assert.ok((await client.request('disconnect')).success)
+        await closed
+        assert.equal((await write).success, false)
+        const blocked = await connect()
+        const blockedClosed = once(blocked.socket, 'close')
+        assert.ok((await blocked.request('initialize', { adapterID: 'MATLAB' })).success)
+        assert.equal((await blocked.request('attach', { token })).success, false)
+        await blockedClosed
+        pending.resolve()
+        await new Promise<void>(resolve => setImmediate(resolve))
+        const replacement = await connect()
         await replacement.attach()
-        assert.equal(matlab.breakpointStatus.length, 1)
-        const cleaned = once(matlab, 'clear-breakpoint')
-        matlab.emit(IMVM.Events.promptChange, PromptState.READY, true)
-        await cleaned
-        assert.equal(matlab.breakpointStatus.length, 0)
-        assert.equal((await replacement.request('threads')).success, true)
+        assert.deepEqual(matlab.breakpointStatus, [{ file: source.path, line: 4, expression: '', anonymous: 0 }])
     })
 
     it('rejects an oversized DAP frame before allocating its advertised body', async () => {

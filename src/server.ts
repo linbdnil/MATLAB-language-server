@@ -80,7 +80,10 @@ export async function startServer (): Promise<void> {
     const documentIndexer = new DocumentIndexer(indexer, fileInfoIndex)
     let supportsWorkDoneProgress = false
     const executionFeedback = new LspExecutionFeedback(connection, () => supportsWorkDoneProgress)
-    const execution = new ExecutionCodeActionProvider(mvm, undefined, document => indexer.getDocumentSections(document), executionFeedback)
+    const traceRunFile = process.argv.includes('--stdio') && process.env.MATLAB_LS_DAP_TRACE === '1'
+        ? (message: string): void => Logger.log(`MATLAB Run File trace: ${message}`)
+        : undefined
+    const execution = new ExecutionCodeActionProvider(mvm, undefined, document => indexer.getDocumentSections(document), executionFeedback, traceRunFile)
     const debugServices = new DebugServices(mvm)
     let tcpDebugServer: TcpDebugServer | undefined
     try {

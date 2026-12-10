@@ -39,6 +39,7 @@ async function fixture (directory: string) {
     const calls: string[] = []
     const evaluations: string[] = []
     const messages: Array<{ type: MessageType, message: string }> = []
+    const traces: string[] = []
     const emitter = new EventEmitter()
     const provider = new ExecutionCodeActionProvider(Object.assign(emitter, {
         isReady: () => mvmReady,
@@ -57,10 +58,10 @@ async function fixture (directory: string) {
     }), async () => enabled, () => [Range.create(0, 0, 2, 0)], {
         start: () => undefined,
         notify: (type, message) => { messages.push({ type, message }) }
-    })
+    }, message => traces.push(message))
     const lookup = (): TextDocument | undefined => current
     return {
-        filename, resolved, uri, doc, provider, emitter, calls, evaluations, messages,
+        filename, resolved, uri, doc, provider, emitter, calls, evaluations, messages, traces,
         enable: (value: boolean) => { enabled = value },
         close: () => { current = undefined },
         mdb: (value: unknown[]) => { mdb = value },
@@ -186,6 +187,8 @@ describe('Standard MATLAB Run File', () => {
             })
             const pending = h.run(file)
             await entered
+            assert.match(h.traces[h.traces.length - 1], /order=3 mdbfileonpath begin$/)
+            assert.ok(h.traces.every(line => !line.includes(h.filename)))
             assert.equal(accepted.length, 1)
             assert.equal(h.provider.canStopRunFile(accepted[0]), false)
             assert.deepEqual(submitted, [])
