@@ -27,19 +27,25 @@ export interface TcpDebugOptions {
     port: number
     token: string
     trace?: boolean
+    autoDiscover?: boolean
 }
 
 export function readTcpDebugOptions (env: NodeJS.ProcessEnv, stdio: boolean): TcpDebugOptions | undefined {
     const port = env.MATLAB_LS_DAP_PORT
-    if (!stdio || port === undefined) return
-    if (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535) {
+    const autoDiscover = env.MATLAB_LS_DAP_DISCOVERY === '1'
+    if (!stdio || (!autoDiscover && port === undefined)) return
+    if (autoDiscover) {
+        if (port !== undefined || process.send === undefined) {
+            throw new Error('Automatic MATLAB DAP discovery requires the stdio launcher IPC channel and no fixed port.')
+        }
+    } else if (port === undefined || !/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535) {
         throw new Error('Set MATLAB_LS_DAP_PORT to a TCP port (1–65535).')
     }
     const token = env.MATLAB_LS_DAP_TOKEN
     if (token === undefined || !/^[a-zA-Z0-9_-]{32,128}$/.test(token)) {
         throw new Error('Set MATLAB_LS_DAP_TOKEN to a random 32–128 character URL-safe token.')
     }
-    return { port: Number(port), token, trace: env.MATLAB_LS_DAP_TRACE === '1' }
+    return { port: autoDiscover ? 0 : Number(port), token, trace: env.MATLAB_LS_DAP_TRACE === '1', autoDiscover }
 }
 
 type State = 'new' | 'initialized' | 'attached' | 'configured' | 'terminating' | 'closing'
@@ -526,7 +532,8 @@ export default class TcpDebugServer {
         readonly mvm: Target,
         private readonly services: DebugServices,
         readonly runFile: RunFile,
-        readonly log: (message: string) => void
+        readonly log: (message: string) => void,
+        onListening?: (port: number) => void
     ) {
         this.token = Buffer.from(options.token)
         this.tracing = options.trace === true
@@ -558,7 +565,10 @@ export default class TcpDebugServer {
         this.listener.on('error', (error: NodeJS.ErrnoException) => this.log(`MATLAB DAP could not listen on ${host}:${options.port}: ${error.code ?? 'TCP error'}.`))
         this.listener.listen(options.port, host, () => {
             const address = this.listener.address()
-            if (address !== null && typeof address !== 'string') this.log(`MATLAB DAP listening on ${host}:${address.port}.`)
+            if (address !== null && typeof address !== 'string') {
+                this.log(`MATLAB DAP listening on ${host}:${address.port}.`)
+                onListening?.(address.port)
+            }
         }).unref()
     }
 

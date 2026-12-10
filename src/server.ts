@@ -31,7 +31,7 @@ import { RequestType } from './indexing/SymbolSearchService'
 import { cacheAndClearProxyEnvironmentVariables } from './utils/ProxyUtils'
 import MatlabDebugAdaptorServer from './debug/MatlabDebugAdaptorServer'
 import { DebugServices } from './debug/DebugServices'
-import TcpDebugServer, { readTcpDebugOptions } from './debug/TcpDebugServer'
+import TcpDebugServer, { readTcpDebugOptions, type TcpDebugOptions } from './debug/TcpDebugServer'
 import MVMServer from './mvm/MVMServer'
 
 import { stopLicensingServer } from './licensing/server'
@@ -86,10 +86,13 @@ export async function startServer (): Promise<void> {
     const execution = new ExecutionCodeActionProvider(mvm, undefined, document => indexer.getDocumentSections(document), executionFeedback, traceRunFile)
     const debugServices = new DebugServices(mvm)
     let tcpDebugServer: TcpDebugServer | undefined
+    let discoverableDap: TcpDebugOptions | undefined
     try {
         const options = readTcpDebugOptions(process.env, process.argv.includes('--stdio'))
         if (options === undefined) {
             void new MatlabDebugAdaptorServer(mvm, debugServices)
+        } else if (options.autoDiscover === true) {
+            discoverableDap = options
         } else {
             tcpDebugServer = new TcpDebugServer(options, mvm, debugServices, execution, message => Logger.log(message))
         }
@@ -148,6 +151,18 @@ export async function startServer (): Promise<void> {
 
     // Handles an initialization request
     connection.onInitialize((params: InitializeParams) => {
+        if (discoverableDap !== undefined && tcpDebugServer === undefined) {
+            const folders = params.workspaceFolders
+            const rootUri = (folders?.length ?? 0) > 1 ? undefined : folders?.[0]?.uri ?? params.rootUri
+            if (rootUri?.startsWith('file:') === true) {
+                tcpDebugServer = new TcpDebugServer(discoverableDap, mvm, debugServices, execution,
+                    message => Logger.log(message), port => {
+                        process.send?.({ type: 'matlab-dap-listening', rootUri, port }, (error: Error | null) => {
+                            if (error != null) Logger.warn('Could not announce the MATLAB DAP endpoint to its launcher.')
+                        })
+                    })
+            } else Logger.warn('Automatic MATLAB DAP discovery requires a single local workspace folder.')
+        }
         ClientCapabilitiesManager.initialize(params.capabilities)
         supportsWorkDoneProgress = params.capabilities.window?.workDoneProgress === true
 
@@ -265,6 +280,7 @@ export async function startServer (): Promise<void> {
     // Handles a shutdown request
     connection.onShutdown(async () => {
         tcpDebugServer?.dispose()
+        if (discoverableDap !== undefined && process.connected) process.send?.({ type: 'matlab-dap-closed' }, () => {})
         sessionOutputLogger.setEnabled(false)
         // Shut down MATLAB
         matlabLifecycleManager.disconnectFromMatlab()
