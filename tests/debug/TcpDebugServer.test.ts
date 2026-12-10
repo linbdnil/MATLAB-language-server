@@ -332,6 +332,114 @@ describe('Standalone TCP DAP', () => {
         assert.deepEqual(matlab.evals, ["if system_dependent('IsDebugMode')==1, dbstep; end", "if system_dependent('IsDebugMode')==1, dbcont; end"])
     })
 
+    it('adopts an unowned Run File pause for sequential stepping and paused Terminate', async () => {
+        const run = runs.submit()
+        matlab.stop()
+        const client = await connect()
+        await client.attach(true, true)
+        await client.event('stopped')
+        let stops = 1
+        for (const command of ['next', 'stepIn', 'stepOut', 'continue']) {
+            assert.equal((await client.request(command, { threadId: 0 })).success, true)
+            matlab.continue()
+            matlab.stop()
+            await client.event('stopped', ++stops)
+        }
+        assert.equal((await client.request('terminate')).success, true)
+        await client.event('terminated')
+        assert.deepEqual(matlab.evals.map(command => command.match(/, (.*); end/)?.[1]),
+            ['dbstep', 'dbstep in', 'dbstep out', 'dbcont', 'dbquit'])
+        assert.equal(runs.active, run)
+        assert.equal(runs.claimed, false)
+        assert.equal(runs.interrupted, 0)
+    })
+
+    it('shows an unowned pause without granting control on ordinary Attach', async () => {
+        matlab.stop()
+        const client = await connect()
+        await client.attach()
+        await client.event('stopped')
+        assert.equal((await client.request('stackTrace', { threadId: 0 })).success, true)
+        assert.equal((await client.request('next', { threadId: 0 })).success, false)
+        const detached = once(client.socket, 'close')
+        assert.equal((await client.request('disconnect')).success, true)
+        await detached
+        const replacement = await connect()
+        await replacement.attach(true, true)
+        await replacement.event('stopped')
+        assert.equal((await replacement.request('next', { threadId: 0 })).success, true)
+        assert.equal(matlab.evals.length, 1)
+    })
+
+    for (const end of ['DBExit', 'READY', 'Detach']) {
+        it(`revokes adopted pause control after ${end}`, async () => {
+            matlab.stop()
+            let client = await connect()
+            await client.attach(true, true)
+            await client.event('stopped')
+            if (end === 'Detach') {
+                const detached = once(client.socket, 'close')
+                assert.equal((await client.request('disconnect')).success, true)
+                await detached
+                client = await connect()
+                await client.attach()
+                await client.event('stopped')
+            } else {
+                if (end === 'DBExit') matlab.emit('ExitDebuggerEvent', { DebugNestLevel: 2, IsDebuggerActive: false })
+                else matlab.emit(IMVM.Events.promptChange, PromptState.READY, true)
+                matlab.stop()
+                await client.event('stopped', 2)
+            }
+            assert.equal((await client.request('next', { threadId: 0 })).success, false)
+            assert.deepEqual(matlab.evals, [])
+        })
+    }
+
+    it('does not grant a busy Interrupt to an adopted pause', async () => {
+        runs.submit()
+        matlab.stop()
+        const client = await connect()
+        await client.attach(true, true)
+        await client.event('stopped')
+        assert.equal((await client.request('continue', { threadId: 0 })).success, true)
+        matlab.continue()
+        matlab.emit(IMVM.Events.promptChange, PromptState.BUSY, false)
+        await client.event('continued')
+        assert.equal((await client.request('pause', { threadId: 0 })).success, false)
+        assert.equal((await client.request('terminate')).success, true)
+        await client.event('terminated')
+        assert.equal(runs.interrupted, 0)
+        assert.equal(matlab.evals.length, 1)
+    })
+
+    for (const kind of ['owned', 'adopted']) {
+        it(`keeps an unconfirmed ${kind} Stop fenced across reconnects to the same pause`, async () => {
+            const original = await connect()
+            if (kind === 'owned') {
+                await original.attach()
+                runs.submit()
+                matlab.stop()
+            } else {
+                matlab.stop()
+                await original.attach(true, true)
+            }
+            await original.event('stopped')
+            matlab.rejectQuit = true
+            const rejected = await original.request('terminate')
+            assert.match(rejected.message ?? '', /did not confirm/)
+            const detached = once(original.socket, 'close')
+            assert.equal((await original.request('disconnect')).success, true)
+            await detached
+            const replacement = await connect()
+            await replacement.attach(true, true)
+            await replacement.event('stopped')
+            const repeated = await replacement.request('terminate')
+            assert.equal(repeated.success, false)
+            assert.match(repeated.message ?? '', /earlier Stop/)
+            assert.equal(matlab.evals.length, 1)
+        })
+    }
+
     it('keeps a paused Run File on Detach and replays the stop once to a new attachment', async () => {
         const original = await connect()
         await original.attach()

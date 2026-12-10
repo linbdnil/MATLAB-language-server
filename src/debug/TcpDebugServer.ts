@@ -384,7 +384,7 @@ class TcpDebugSession extends dap.DebugSession {
             case 'stepIn':
             case 'stepOut': {
                 if (args.threadId !== threadId) throw new Error('Unknown MATLAB thread.')
-                this.server.requireOwnedRun(this, target.run)
+                this.server.requirePausedControl(this, target.run)
                 const handlers = {
                     continue: this.adapter.continueRequest,
                     next: this.adapter.nextRequest,
@@ -516,6 +516,8 @@ export default class TcpDebugServer {
     private prompt?: PromptState
     private candidate?: { token: RunFileExecutionToken, owner: TcpDebugSession }
     private run?: { token: RunFileExecutionToken, owner: TcpDebugSession }
+    private adoptedPauseOwner?: TcpDebugSession
+    private submittedStopPause?: number
     private readonly removeRunListener: () => void
     private disposed = false
 
@@ -619,6 +621,7 @@ export default class TcpDebugServer {
 
     release (session: TcpDebugSession): void {
         if (this.session === session) this.session = undefined
+        if (this.adoptedPauseOwner === session) this.adoptedPauseOwner = undefined
         this.terminatingSessions.delete(session)
     }
 
@@ -643,7 +646,10 @@ export default class TcpDebugServer {
     replayPause (session: TcpDebugSession, adopt: boolean): void {
         if (this.stopped === undefined) return
         const run = this.run
-        if (adopt && run?.owner.closed === true && this.runFile.canStopRunFile(run.token)) run.owner = session
+        if (adopt) {
+            if (run?.owner.closed === true && this.runFile.canStopRunFile(run.token)) run.owner = session
+            else this.adoptedPauseOwner = session
+        }
         session.stopped(this.stopped)
     }
 
@@ -655,6 +661,10 @@ export default class TcpDebugServer {
         if (token === undefined || this.ownedRun(session) !== token) {
             throw new Error('Run the saved MATLAB file from this attached editor before controlling its execution.')
         }
+    }
+
+    requirePausedControl (session: TcpDebugSession, token?: RunFileExecutionToken): void {
+        if (this.adoptedPauseOwner !== session) this.requireOwnedRun(session, token)
     }
 
     isRunningDebuggee (): boolean {
@@ -671,10 +681,18 @@ export default class TcpDebugServer {
 
     async stopOwnedRun (session: TcpDebugSession, target: RequestTarget): Promise<boolean> {
         const token = target.run
-        if (token === undefined || this.ownedRun(session) !== token || !this.mvm.isReady()) return false
+        const ownsRun = token !== undefined && this.ownedRun(session) === token
+        const adopted = target.pause !== undefined && this.adoptedPauseOwner === session
+        if ((!ownsRun && !adopted) || this.session !== session || !this.mvm.isReady()) return false
         if (target.pause !== this.stopped) throw new Error('The MATLAB pause has changed since Stop was requested.')
         if (this.stopped === undefined) return this.interruptOwnedRun(session, token)
-        if (!this.runFile.claimRunFileStop(token)) return false
+        if (ownsRun) {
+            if (!this.runFile.claimRunFileStop(token)) return false
+        } else if (this.submittedStopPause === this.stopped) {
+            // An earlier dbquit may still take effect, even after a new Attach.
+            throw new Error('MATLAB has not confirmed the earlier Stop for this pause.')
+        }
+        this.submittedStopPause = this.stopped
         this.trace('submit MATLAB dbquit')
         let result: unknown
         try {
@@ -684,7 +702,8 @@ export default class TcpDebugServer {
             throw new Error('MATLAB did not confirm whether Stop took effect. Check the current execution in MATLAB.')
         }
         if (typeof result === 'object' && result !== null && 'error' in result) {
-            this.runFile.releaseRunFileStop(token)
+            if (ownsRun) this.runFile.releaseRunFileStop(token)
+            if (this.submittedStopPause === target.pause) this.submittedStopPause = undefined
             throw new Error('MATLAB rejected the request to stop debugging.')
         }
         return true
@@ -725,7 +744,10 @@ export default class TcpDebugServer {
         if (debuggerStillActive) {
             this.stopped = undefined
             this.enterPause('DBExit')
-        } else this.leavePause('DBExit')
+        } else {
+            this.adoptedPauseOwner = undefined
+            this.leavePause('DBExit')
+        }
     }
 
     private readonly onPrompt = (state: PromptState, idle: boolean): void => {
@@ -734,6 +756,7 @@ export default class TcpDebugServer {
         this.idle = state === PromptState.READY && idle
         if (this.idle) {
             this.run = undefined
+            this.adoptedPauseOwner = undefined
             this.leavePause('READY')
             this.session?.refreshBreakpoints()
         }
@@ -742,6 +765,8 @@ export default class TcpDebugServer {
     private readonly onMatlabState = (state: MatlabMVMConnectionState): void => {
         if (state !== MatlabMVMConnectionState.DISCONNECTED) return
         this.generation++
+        this.adoptedPauseOwner = undefined
+        this.submittedStopPause = undefined
         this.recovering = undefined
         this.matlabLifetime.abort(new Error('The MATLAB connection ended.'))
         this.matlabLifetime = new AbortController()
