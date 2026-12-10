@@ -85,12 +85,15 @@ export default class MatlabDebugAdaptor {
 
     private _hasShownReplWarning: number = 0;
 
-    constructor (mvm: IMVM, debugServices: DebugServices) {
+    constructor (mvm: IMVM, debugServices: DebugServices, private readonly tcp = false) {
         this._mvm = mvm;
         this._debugServices = debugServices;
 
         this._pendingSetBreakpointPromise = undefined;
         this._pendingTemporaryStackChangePromise = undefined;
+
+        // TCP tracks MATLAB events at the listener level, across individual sockets.
+        if (tcp) return;
 
         this._mvm.on(IMVM.Events.stateChange, (state: MatlabMVMConnectionState) => {
             if (state === MatlabMVMConnectionState.DISCONNECTED) {
@@ -552,31 +555,29 @@ export default class MatlabDebugAdaptor {
     }
 
     async continueRequest (response: DebugProtocol.ContinueResponse, args: DebugProtocol.ContinueArguments, request?: DebugProtocol.Request): Promise<void> {
-        try {
-            await this._mvm.eval("if system_dependent('IsDebugMode')==1, dbcont; end");
-        } catch (e) {}
-        this.sendResponse(response);
+        if (this.tcp) response.body = { allThreadsContinued: true };
+        await this._resumeExecution(response, 'dbcont');
     }
 
     async nextRequest (response: DebugProtocol.NextResponse, args: DebugProtocol.NextArguments, request?: DebugProtocol.Request): Promise<void> {
-        try {
-            await this._mvm.eval("if system_dependent('IsDebugMode')==1, dbstep; end");
-        } catch (e) {}
-
-        this.sendResponse(response);
+        await this._resumeExecution(response, 'dbstep');
     }
 
     async stepInRequest (response: DebugProtocol.StepInResponse, args: DebugProtocol.StepInArguments, request?: DebugProtocol.Request): Promise<void> {
-        try {
-            await this._mvm.eval("if system_dependent('IsDebugMode')==1, dbstep in; end");
-        } catch (e) {}
-        this.sendResponse(response);
+        await this._resumeExecution(response, 'dbstep in');
     }
 
     async stepOutRequest (response: DebugProtocol.StepOutResponse, args: DebugProtocol.StepOutArguments, request?: DebugProtocol.Request): Promise<void> {
+        await this._resumeExecution(response, 'dbstep out');
+    }
+
+    private async _resumeExecution (response: DebugProtocol.Response, command: string): Promise<void> {
         try {
-            await this._mvm.eval("if system_dependent('IsDebugMode')==1, dbstep out; end");
-        } catch (e) {}
+            const result: unknown = await this._mvm.eval(`if system_dependent('IsDebugMode')==1, ${command}; end`);
+            if (this.tcp && isError(result)) throw new Error('MATLAB rejected the debug command.');
+        } catch (error) {
+            if (this.tcp) throw error;
+        }
         this.sendResponse(response);
     }
 
@@ -601,7 +602,11 @@ export default class MatlabDebugAdaptor {
         try {
             stackResponse = await this._mvm.feval('dbstack', 1, ['-completenames']);
         } catch (e) {
+            if (this.tcp) throw e;
             return;
+        }
+        if (this.tcp && (isError(stackResponse) || !Array.isArray(stackResponse?.result))) {
+            throw new Error('MATLAB did not return the call stack.');
         }
 
         const transformStack = (stack: MatlabData): debug.StackFrame[] => {
@@ -653,26 +658,32 @@ export default class MatlabDebugAdaptor {
     async variablesRequest (response: DebugProtocol.VariablesResponse, args: DebugProtocol.VariablesArguments, request?: DebugProtocol.Request): Promise<void> {
         response.body = { variables: [] };
 
-        let stackChanger;
-        try {
-            stackChanger = await this._moveToFrame(args.variablesReference);
-        } catch (e) {
-            this.sendResponse(response);
-            return;
-        }
-
-        const maybeVariableResult = await this._mvm.feval('matlab.internal.datatoolsservices.getWorkspaceDisplay', 1, ['caller']);
-
-        if (stackChanger != null) {
+        let maybeVariableResult;
+        if (this.tcp) {
+            maybeVariableResult = await this._readTcpWorkspace(args.variablesReference);
+        } else {
+            let stackChanger;
             try {
-                void stackChanger.revert();
+                stackChanger = await this._moveToFrame(args.variablesReference);
             } catch (e) {
                 this.sendResponse(response);
                 return;
             }
+
+            maybeVariableResult = await this._mvm.feval('matlab.internal.datatoolsservices.getWorkspaceDisplay', 1, ['caller']);
+
+            if (stackChanger != null) {
+                try {
+                    void stackChanger.revert();
+                } catch (e) {
+                    this.sendResponse(response);
+                    return;
+                }
+            }
         }
 
         if (isError(maybeVariableResult)) {
+            if (this.tcp) throw new Error('MATLAB did not return the selected workspace.');
             this.sendResponse(response);
             return;
         }
@@ -712,6 +723,43 @@ export default class MatlabDebugAdaptor {
         }
 
         this.sendResponse(response);
+    }
+
+    private async _readTcpWorkspace (frame: number): Promise<MatlabData> {
+        const current = await this._tcpWorkspaceIndex();
+        if (frame < 1 || frame > this._numberOfStackFrames) {
+            throw new Error('The selected MATLAB stack frame is no longer available.');
+        }
+        const amount = this._numberOfStackFrames - current + 1 - frame;
+        if (amount !== 0) await this._moveTcpWorkspace(amount);
+        try {
+            const result = await this._mvm.feval('matlab.internal.datatoolsservices.getWorkspaceDisplay', 1, ['caller']);
+            if (amount === 0 && await this._tcpWorkspaceIndex() !== current) {
+                throw new Error('The MATLAB workspace changed while reading variables.');
+            }
+            return result;
+        } finally {
+            if (amount !== 0) await this._restoreTcpWorkspace(current + amount, amount);
+        }
+    }
+
+    private async _tcpWorkspaceIndex (): Promise<number> {
+        const stack = await this._mvm.feval('dbstack', 2, []);
+        const frame = stack?.result?.[1];
+        if (typeof frame !== 'number' || !Number.isInteger(frame) || frame < 1 || frame > this._numberOfStackFrames) {
+            throw new Error('The selected MATLAB stack frame is no longer available.');
+        }
+        return frame;
+    }
+
+    protected async _restoreTcpWorkspace (frame: number, amount: number): Promise<void> {
+        if (await this._tcpWorkspaceIndex() !== frame) throw new Error('The MATLAB workspace changed while reading variables.');
+        await this._moveTcpWorkspace(-amount);
+    }
+
+    private async _moveTcpWorkspace (amount: number): Promise<void> {
+        const moved = await this._mvm.feval(amount > 0 ? 'dbup' : 'dbdown', 0, [Math.abs(amount)]);
+        if (isError(moved)) throw new Error('MATLAB rejected the stack frame change.');
     }
 
     async evaluateRequest (response: DebugProtocol.EvaluateResponse, args: DebugProtocol.EvaluateArguments, request?: DebugProtocol.Request): Promise<void> {

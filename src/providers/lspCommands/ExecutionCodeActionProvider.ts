@@ -2,6 +2,7 @@ import { randomUUID } from 'crypto'
 import { CodeAction, CodeActionKind, CodeActionParams, ErrorCodes, LSPErrorCodes, MessageType, Position, Range, ResponseError } from 'vscode-languageserver/node'
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import ConfigurationManager from '../../lifecycle/ConfigurationManager'
+import Logger from '../../logging/Logger'
 import MVM, { IMVM, MatlabMVMConnectionState, PromptState } from '../../mvm/impl/MVM'
 import type { Capability } from '../../mvm/impl/RunOptions'
 import { sectionArguments, sectionAtLine } from './RunSection'
@@ -16,6 +17,14 @@ export const RUN_SECTION_KIND = 'matlab.execution.runSection'
 
 export const RUN_FILE = 'matlabls.execution.runFile'
 export const RUN_FILE_KIND = 'matlab.execution.runFile'
+
+export type RunFileExecutionToken = symbol
+
+interface RunFileExecutionListener {
+    accepted?: (token: RunFileExecutionToken) => void
+    submitted: (token: RunFileExecutionToken) => void
+    settled: (token: RunFileExecutionToken) => void
+}
 
 export const INTERRUPT_SESSION = 'matlabls.execution.interruptSession'
 const interruptKind = 'matlab.execution.interruptSession'
@@ -99,6 +108,8 @@ interface ActiveExecution {
     submitted: boolean
     interruptible: boolean
     interruptRequested: boolean
+    stopClaimed: boolean
+    runFileToken?: RunFileExecutionToken
     progress?: ExecutionProgress
     disconnect: () => void
 }
@@ -118,6 +129,7 @@ function responseError (response: unknown): { message: string, structured: boole
 
 export default class ExecutionCodeActionProvider {
     private readonly snapshots = new Map<string, ExecutionSnapshot>()
+    private readonly runFileListeners = new Set<RunFileExecutionListener>()
     private connected = false
     private connectionGeneration = 0
     private idle = false
@@ -173,10 +185,61 @@ export default class ExecutionCodeActionProvider {
         }
     }
 
-    private interruptTarget (): ActiveExecution | undefined {
+    private interruptTarget (claimed = false): ActiveExecution | undefined {
         const execution = this.active
-        if (execution?.interruptible === true && this.connected && this.mvm.isReady() &&
-            execution.connectionGeneration === this.connectionGeneration) return execution
+        if (execution?.submitted === true && execution.interruptible && this.connected && this.mvm.isReady() &&
+            execution.connectionGeneration === this.connectionGeneration && execution.stopClaimed === claimed) return execution
+    }
+
+    onRunFileExecution (listener: RunFileExecutionListener): () => void {
+        this.runFileListeners.add(listener)
+        return () => { this.runFileListeners.delete(listener) }
+    }
+
+    private notifyRunFile (phase: keyof RunFileExecutionListener, token: RunFileExecutionToken): void {
+        for (const listener of this.runFileListeners) {
+            try {
+                listener[phase]?.(token)
+            } catch (error) {
+                Logger.error(`Run File ${phase} listener failed: ${String(error)}`)
+            }
+        }
+    }
+
+    private runFileStopTarget (token: RunFileExecutionToken, claimed = false): ActiveExecution | undefined {
+        const execution = this.interruptTarget(claimed)
+        if (execution?.runFileToken !== undefined && execution.runFileToken === token) return execution
+    }
+
+    canStopRunFile (token: RunFileExecutionToken): boolean {
+        return this.runFileStopTarget(token) !== undefined
+    }
+
+    claimRunFileStop (token: RunFileExecutionToken): boolean {
+        const execution = this.runFileStopTarget(token)
+        if (execution === undefined) return false
+        execution.stopClaimed = true
+        return true
+    }
+
+    // A confirmed rejection of dbquit allows a retry while the same execution is live.
+    releaseRunFileStop (token: RunFileExecutionToken): void {
+        const execution = this.runFileStopTarget(token, true)
+        if (execution !== undefined) execution.stopClaimed = false
+    }
+
+    interruptRunFile (token: RunFileExecutionToken): boolean {
+        const execution = this.runFileStopTarget(token)
+        if (execution === undefined) return false
+        this.requestInterrupt(execution)
+        return true
+    }
+
+    private requestInterrupt (execution: ActiveExecution): void {
+        execution.interruptible = false
+        this.mvm.interrupt()
+        execution.interruptRequested = true
+        this.feedback?.notify(MessageType.Info, 'MATLAB session interrupt requested. MATLAB has not confirmed that execution stopped.')
     }
 
     async interruptAction (params: CodeActionParams, getDocument: (uri: string) => TextDocument | undefined): Promise<CodeAction | undefined> {
@@ -206,10 +269,7 @@ export default class ExecutionCodeActionProvider {
             this.feedback?.notify(MessageType.Warning, message)
             return { status: 'refused', message }
         }
-        execution.interruptible = false
-        this.mvm.interrupt()
-        execution.interruptRequested = true
-        this.feedback?.notify(MessageType.Info, 'MATLAB session interrupt requested. MATLAB has not confirmed that execution stopped.')
+        this.requestInterrupt(execution)
         return { status: 'interruptRequested' }
     }
 
@@ -310,6 +370,7 @@ export default class ExecutionCodeActionProvider {
             submitted: false,
             interruptible: false,
             interruptRequested: false,
+            stopClaimed: false,
             disconnect: () => {
                 disconnected = true
                 signalDisconnect()
@@ -317,8 +378,10 @@ export default class ExecutionCodeActionProvider {
         }
         execution.progress = this.feedback?.start(execution.id, actions[command].title)
         this.active = execution
+        const runFileToken = command === RUN_FILE ? Symbol('Run File execution') : undefined
         let ending = 'Execution rejected before submission'
         try {
+            if (runFileToken !== undefined) this.notifyRunFile('accepted', runFileToken)
             const dispatch = async (): Promise<{ kind: 'response', value: unknown }> => {
                 if (command === RUN_FILE) {
                     const target = fileTarget(uri)
@@ -341,6 +404,11 @@ export default class ExecutionCodeActionProvider {
                 execution.interruptible = true
                 this.reportActivity()
                 try {
+                    if (runFileToken !== undefined) {
+                        // Capture ownership before eval can emit synchronous debugger events.
+                        this.notifyRunFile('submitted', runFileToken)
+                        execution.runFileToken = runFileToken
+                    }
                     return { kind: 'response', value: await run() }
                 } catch (error) {
                     if (error instanceof ResponseError) throw error
@@ -357,16 +425,17 @@ export default class ExecutionCodeActionProvider {
             }
             ending = 'Response settled'
             const details = responseError(finished.value)
-            const mergeWithInterrupt = execution.interruptRequested && details?.structured === false
+            // A paused dbquit can also settle the Run File eval without error details.
+            const mergeWithStop = details?.structured === false && (execution.interruptRequested || execution.stopClaimed)
             if (nativeSection && typeof finished.value === 'object' && finished.value !== null && 'error' in finished.value) {
-                if (mergeWithInterrupt) {
+                if (mergeWithStop) {
                     throw new ExecutionFailure('mvmError', 'MATLAB returned an error without details after an interrupt was requested.', false)
                 }
                 throw new ExecutionFailure('mvmError',
                     'MATLAB returned an error while evaluating the section. MVM request error: ' +
                     (details?.message ?? 'No error details were returned.'))
             }
-            if (details !== undefined && !mergeWithInterrupt) {
+            if (details !== undefined && !mergeWithStop) {
                 const label = details.structured ? 'MATLAB reported an execution error: ' : 'MVM request error: '
                 this.feedback?.notify(MessageType.Error, label + details.message)
             }
@@ -381,6 +450,7 @@ export default class ExecutionCodeActionProvider {
         } finally {
             execution.progress?.end(ending)
             if (this.active === execution) this.active = undefined
+            if (runFileToken !== undefined) this.notifyRunFile('settled', runFileToken)
         }
     }
 }

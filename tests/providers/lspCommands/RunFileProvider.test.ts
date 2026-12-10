@@ -4,9 +4,9 @@ import { mkdtemp, realpath, rm, unlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { Range } from 'vscode-languageserver'
+import { MessageType, Range } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
-import ExecutionCodeActionProvider, { RUN_FILE, RUN_FILE_KIND, RUN_SECTION, RUN_SELECTION } from '../../../src/providers/lspCommands/ExecutionCodeActionProvider'
+import ExecutionCodeActionProvider, { RUN_FILE, RUN_FILE_KIND, RUN_SECTION, RUN_SELECTION, type RunFileExecutionToken } from '../../../src/providers/lspCommands/ExecutionCodeActionProvider'
 import { fileTarget } from '../../../src/providers/lspCommands/RunFile'
 
 const text = "% café\nx = 1;\n"
@@ -33,29 +33,42 @@ async function fixture (directory: string) {
     let mdb: unknown[] = [resolved, 1]
     let which: unknown = resolved
     let onMdb: () => Promise<void> = async () => {}
+    let onEval: () => Promise<unknown> = async () => {}
+    let onInterrupt: () => void = () => {}
+    let mvmReady = true
     const calls: string[] = []
     const evaluations: string[] = []
+    const messages: Array<{ type: MessageType, message: string }> = []
     const emitter = new EventEmitter()
     const provider = new ExecutionCodeActionProvider(Object.assign(emitter, {
-        isReady: () => true,
-        interrupt: () => {},
+        isReady: () => mvmReady,
+        interrupt: () => { onInterrupt() },
         getMatlabRelease: () => 'R2026b',
-        eval: async (command: string) => { evaluations.push(command) },
+        eval: (command: string): Promise<void> => {
+            evaluations.push(command)
+            return onEval() as Promise<void>
+        },
         feval: async (command: string) => {
             calls.push(command)
             if (command === 'mdbfileonpath') { await onMdb(); return { result: mdb } }
             if (command === 'evalin') return { result: [which] }
             return { result: [] }
         }
-    }), async () => enabled, () => [Range.create(0, 0, 2, 0)])
+    }), async () => enabled, () => [Range.create(0, 0, 2, 0)], {
+        start: () => undefined,
+        notify: (type, message) => { messages.push({ type, message }) }
+    })
     const lookup = (): TextDocument | undefined => current
     return {
-        filename, resolved, uri, doc, emitter, calls, evaluations,
+        filename, resolved, uri, doc, provider, emitter, calls, evaluations, messages,
         enable: (value: boolean) => { enabled = value },
         close: () => { current = undefined },
         mdb: (value: unknown[]) => { mdb = value },
         which: (value: unknown) => { which = value },
         onMdb: (callback: () => Promise<void>) => { onMdb = callback },
+        onEval: (callback: () => Promise<unknown>) => { onEval = callback },
+        onInterrupt: (callback: () => void) => { onInterrupt = callback },
+        mvmReady: (value: boolean) => { mvmReady = value },
         ready: () => emitter.emit('promptChange', 'READY', true),
         connect: () => { emitter.emit('stateChange', 'connected'); emitter.emit('promptChange', 'READY', true) },
         action: async (command = RUN_FILE as string, only?: string[]) => await provider.action({
@@ -156,6 +169,14 @@ describe('Standard MATLAB Run File', () => {
             h.emitter.emit('promptChange', 'BUSY', false)
             await assert.rejects(h.run(file), /idle/)
             h.ready()
+            const accepted: RunFileExecutionToken[] = []
+            const submitted: RunFileExecutionToken[] = []
+            const settled: RunFileExecutionToken[] = []
+            h.provider.onRunFileExecution({
+                accepted: token => { accepted.push(token) },
+                submitted: token => { submitted.push(token) },
+                settled: token => { settled.push(token) }
+            })
             let enter = (): void => {}
             let finish = (): void => {}
             const entered = new Promise<void>(resolve => { enter = resolve })
@@ -165,6 +186,10 @@ describe('Standard MATLAB Run File', () => {
             })
             const pending = h.run(file)
             await entered
+            assert.equal(accepted.length, 1)
+            assert.equal(h.provider.canStopRunFile(accepted[0]), false)
+            assert.deepEqual(submitted, [])
+            assert.deepEqual(settled, [])
             assert.equal(await h.interruptAction(), undefined)
             assert.equal((await h.interrupt()).status, 'refused')
             for (const command of [RUN_FILE, RUN_SECTION, RUN_SELECTION] as const) {
@@ -172,6 +197,7 @@ describe('Standard MATLAB Run File', () => {
             }
             h.emitter.emit('stateChange', 'disconnected')
             await assert.rejects(pending, /disconnected before Run File was submitted/)
+            assert.deepEqual(settled, accepted)
             h.connect()
             finish()
             await Promise.resolve()
@@ -186,6 +212,237 @@ describe('Standard MATLAB Run File', () => {
             h.onMdb(async () => { await writeFile(h.filename, 'x = 2;') })
             await assert.rejects(h.run((await h.action())?.command?.arguments), /editor buffer differs/)
             assert.deepEqual(h.evaluations, [])
+        })
+    })
+})
+
+describe('Run File debugger ownership', () => {
+    it('tracks acceptance and submission with the same token before a synchronous native debugger event', async () => {
+        await setup(async h => {
+            h.enable(true)
+            h.connect()
+            const accepted: RunFileExecutionToken[] = []
+            const submitted: RunFileExecutionToken[] = []
+            const settled: RunFileExecutionToken[] = []
+            const events: string[] = []
+            const eligibleBeforeEval: boolean[] = []
+            const dispose = h.provider.onRunFileExecution({
+                accepted: token => {
+                    accepted.push(token)
+                    events.push('accepted')
+                },
+                submitted: token => {
+                    submitted.push(token)
+                    events.push('submitted')
+                    eligibleBeforeEval.push(h.provider.canStopRunFile(token))
+                },
+                settled: token => {
+                    settled.push(token)
+                    events.push('settled')
+                }
+            })
+            for (const command of [RUN_SECTION, RUN_SELECTION] as const) {
+                await h.run((await h.action(command))?.command?.arguments, command)
+                h.ready()
+            }
+            assert.deepEqual(events, [])
+            h.mdb([h.resolved, 0])
+            const file = (await h.action())?.command?.arguments
+            await assert.rejects(h.run(file), /search path/)
+            assert.deepEqual(events, ['accepted', 'settled'])
+            assert.deepEqual(settled, accepted)
+            assert.deepEqual(submitted, [])
+            h.mdb([h.resolved, 1])
+            h.onMdb(async () => { assert.deepEqual(events, ['accepted', 'settled', 'accepted']) })
+            h.emitter.once('EnterDebuggerEvent', () => {
+                assert.equal(submitted.length, 1)
+                assert.equal(h.provider.canStopRunFile(submitted[0]), true)
+                events.push('stopped')
+            })
+            h.onEval(async () => { h.emitter.emit('EnterDebuggerEvent') })
+            await h.run(file)
+            assert.notEqual(accepted[0], accepted[1])
+            assert.deepEqual(submitted, accepted.slice(1))
+            assert.deepEqual(settled, accepted)
+            const expected = ['accepted', 'settled', 'accepted', 'submitted', 'stopped', 'settled']
+            assert.deepEqual(events, expected)
+            assert.deepEqual(eligibleBeforeEval, [false])
+
+            dispose()
+            h.ready()
+            h.onMdb(async () => {})
+            await h.run(file)
+            assert.deepEqual(events, expected)
+        })
+    })
+
+    it('allows one scoped interrupt and preserves the LSP interrupt acknowledgment', async () => {
+        await setup(async h => {
+            h.enable(true)
+            h.connect()
+            let submitted!: RunFileExecutionToken
+            let finish!: () => void
+            h.provider.onRunFileExecution({ submitted: token => { submitted = token }, settled: () => {} })
+            const entered = new Promise<void>(resolve => {
+                h.onEval(() => new Promise<void>(done => { finish = done; resolve() }))
+            })
+            const pending = h.run((await h.action())?.command?.arguments)
+            await entered
+
+            let interrupts = 0
+            h.onInterrupt(() => {
+                assert.equal(h.provider.canStopRunFile(submitted), false)
+                interrupts++
+            })
+            assert.equal(h.provider.interruptRunFile(Symbol()), false)
+            h.mvmReady(false)
+            assert.equal(h.provider.interruptRunFile(submitted), false)
+            h.mvmReady(true)
+            assert.ok(await h.interruptAction())
+            assert.equal(h.provider.interruptRunFile(submitted), true)
+            h.provider.releaseRunFileStop(submitted)
+            assert.equal(h.provider.interruptRunFile(submitted), false)
+            assert.equal(h.provider.claimRunFileStop(submitted), false)
+            assert.equal(await h.interruptAction(), undefined)
+            assert.equal(interrupts, 1)
+            assert.deepEqual(h.messages.map(({ type }) => type), [MessageType.Info])
+            finish()
+            await pending
+        })
+    })
+
+    it('releases a rejected paused Stop while the original Run File is live', async () => {
+        await setup(async h => {
+            h.enable(true)
+            h.connect()
+            let token!: RunFileExecutionToken
+            let finish!: () => void
+            h.provider.onRunFileExecution({ submitted: value => { token = value }, settled: () => {} })
+            const entered = new Promise<void>(resolve => {
+                h.onEval(() => new Promise<void>(done => { finish = done; resolve() }))
+            })
+            const pending = h.run((await h.action())?.command?.arguments)
+            await entered
+            h.emitter.emit('promptChange', 'DEBUG', true)
+            assert.equal(h.provider.claimRunFileStop(token), true)
+            assert.equal(await h.interruptAction(), undefined)
+            h.provider.releaseRunFileStop(Symbol())
+            assert.equal(h.provider.canStopRunFile(token), false)
+            h.provider.releaseRunFileStop(token)
+            assert.equal(h.provider.canStopRunFile(token), true)
+            assert.ok(await h.interruptAction())
+            assert.equal(h.provider.claimRunFileStop(token), true)
+
+            h.ready()
+            h.emitter.emit('promptChange', 'BUSY', false)
+            h.provider.releaseRunFileStop(token)
+            assert.equal(h.provider.canStopRunFile(token), false)
+            finish()
+            await pending
+            h.provider.releaseRunFileStop(token)
+            assert.equal(h.provider.canStopRunFile(token), false)
+        })
+    })
+
+    it('merges only the detail-free Run File error from a claimed paused Stop', async () => {
+        const noDetails = { error: {} }
+        const transportMessage = 'MVM request error: MATLAB returned an error response without details.'
+        const cases = [
+            { stop: 'claimed', response: noDetails, message: undefined },
+            { stop: 'claimed', response: { error: { id: 'Tests:RunError', msg: 'Program error' } },
+                message: 'MATLAB reported an execution error: Tests:RunError: Program error' },
+            { stop: 'released', response: noDetails, message: transportMessage },
+            { stop: undefined, response: noDetails, message: transportMessage }
+        ] as const
+        await setup(async h => {
+            h.enable(true)
+            h.connect()
+            let token!: RunFileExecutionToken
+            h.provider.onRunFileExecution({ submitted: value => { token = value }, settled: () => {} })
+            const args = (await h.action())?.command?.arguments
+            for (const { stop, response, message } of cases) {
+                h.onEval(async () => {
+                    if (stop !== undefined) {
+                        h.emitter.emit('promptChange', 'DEBUG', true)
+                        assert.equal(h.provider.claimRunFileStop(token), true)
+                        if (stop === 'released') h.provider.releaseRunFileStop(token)
+                    }
+                    return response
+                })
+                assert.deepEqual(await h.run(args), { status: 'completed' })
+                assert.deepEqual(h.messages.splice(0), message === undefined ? [] : [{ type: MessageType.Error, message }])
+                h.ready()
+            }
+        })
+    })
+
+    it('revokes old ownership across disconnect and a replacement run', async () => {
+        await setup(async h => {
+            h.enable(true)
+            h.connect()
+            const submitted: RunFileExecutionToken[] = []
+            const settled: RunFileExecutionToken[] = []
+            h.provider.onRunFileExecution({
+                submitted: token => { submitted.push(token) },
+                settled: token => { settled.push(token) }
+            })
+            let finishFirst!: () => void
+            const firstEntered = new Promise<void>(resolve => {
+                h.onEval(() => new Promise<void>(done => { finishFirst = done; resolve() }))
+            })
+            const first = h.run((await h.action())?.command?.arguments)
+            const disconnected = assert.rejects(first, /disconnected during execution/)
+            await firstEntered
+            const oldToken = submitted[0]
+            assert.equal(h.provider.canStopRunFile(oldToken), true)
+            assert.equal(h.provider.claimRunFileStop(oldToken), true)
+            h.emitter.emit('stateChange', 'disconnected')
+            h.provider.releaseRunFileStop(oldToken)
+            assert.equal(h.provider.claimRunFileStop(oldToken), false)
+            await disconnected
+            assert.deepEqual(settled, [oldToken])
+
+            h.connect()
+            let finishSecond!: () => void
+            const secondEntered = new Promise<void>(resolve => {
+                h.onEval(() => new Promise<void>(done => { finishSecond = done; resolve() }))
+            })
+            const second = h.run((await h.action())?.command?.arguments)
+            await secondEntered
+            const newToken = submitted[1]
+            assert.notEqual(newToken, oldToken)
+            finishFirst()
+            assert.equal(h.provider.interruptRunFile(oldToken), false)
+            assert.equal(h.provider.claimRunFileStop(newToken), true)
+            h.provider.releaseRunFileStop(oldToken)
+            assert.equal(h.provider.claimRunFileStop(newToken), false)
+            assert.equal(h.provider.interruptRunFile(newToken), false)
+            finishSecond()
+            await second
+            assert.deepEqual(settled, [oldToken, newToken])
+        })
+    })
+
+    it('settles ownership after a synchronous eval failure and an asynchronous rejection', async () => {
+        await setup(async h => {
+            h.enable(true)
+            h.connect()
+            const submitted: RunFileExecutionToken[] = []
+            const settled: RunFileExecutionToken[] = []
+            h.provider.onRunFileExecution({
+                submitted: token => { submitted.push(token) },
+                settled: token => { settled.push(token) }
+            })
+            const file = (await h.action())?.command?.arguments
+            const fail = (): never => { throw new Error('MVM failure') }
+            h.onEval(fail)
+            await assert.rejects(h.run(file), /could not be confirmed/)
+            h.ready()
+            h.onEval(async () => { fail() })
+            await assert.rejects(h.run(file), /could not be confirmed/)
+            assert.equal(submitted.length, 2)
+            assert.deepEqual(settled, submitted)
+            assert.ok(settled.every(token => !h.provider.canStopRunFile(token)))
         })
     })
 })

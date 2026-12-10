@@ -31,6 +31,7 @@ import { RequestType } from './indexing/SymbolSearchService'
 import { cacheAndClearProxyEnvironmentVariables } from './utils/ProxyUtils'
 import MatlabDebugAdaptorServer from './debug/MatlabDebugAdaptorServer'
 import { DebugServices } from './debug/DebugServices'
+import TcpDebugServer, { readTcpDebugOptions } from './debug/TcpDebugServer'
 import MVMServer from './mvm/MVMServer'
 
 import { stopLicensingServer } from './licensing/server'
@@ -71,8 +72,6 @@ export async function startServer (): Promise<void> {
     ConfigurationManager.addSettingCallback('enableSessionOutputLogging', configuration => {
         sessionOutputLogger.setEnabled(configuration.enableSessionOutputLogging)
     })
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    const matlabDebugAdaptor = new MatlabDebugAdaptorServer(mvm, new DebugServices(mvm));
 
     const pathResolver = new PathResolver(mvm)
     const fileInfoIndex = new FileInfoIndex()
@@ -82,6 +81,18 @@ export async function startServer (): Promise<void> {
     let supportsWorkDoneProgress = false
     const executionFeedback = new LspExecutionFeedback(connection, () => supportsWorkDoneProgress)
     const execution = new ExecutionCodeActionProvider(mvm, undefined, document => indexer.getDocumentSections(document), executionFeedback)
+    const debugServices = new DebugServices(mvm)
+    let tcpDebugServer: TcpDebugServer | undefined
+    try {
+        const options = readTcpDebugOptions(process.env, process.argv.includes('--stdio'))
+        if (options === undefined) {
+            void new MatlabDebugAdaptorServer(mvm, debugServices)
+        } else {
+            tcpDebugServer = new TcpDebugServer(options, mvm, debugServices, execution, message => Logger.log(message))
+        }
+    } catch (error) {
+        Logger.error(error instanceof Error ? error.message : 'Could not configure MATLAB TCP DAP.')
+    }
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     const mvmServer = new MVMServer(mvm, NotificationService, (run, isUserEval) => execution.trackCommand(run, isUserEval))
 
@@ -250,6 +261,7 @@ export async function startServer (): Promise<void> {
 
     // Handles a shutdown request
     connection.onShutdown(async () => {
+        tcpDebugServer?.dispose()
         sessionOutputLogger.setEnabled(false)
         // Shut down MATLAB
         matlabLifecycleManager.disconnectFromMatlab()
