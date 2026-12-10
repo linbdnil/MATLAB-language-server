@@ -21,6 +21,7 @@ class Matlab extends EventEmitter {
     quitWait?: Promise<void>
     variablesWait?: Promise<void>
     stackWait?: Promise<void>
+    emptyStack = false
     breakpointWait?: Promise<void>
     breakpointStatus = [] as Array<{ file: string, line: number, expression: string, anonymous: number }>
 
@@ -45,7 +46,8 @@ class Matlab extends EventEmitter {
                 }
                 return { result: nargout === 2
                     ? [[], this.frame]
-                    : [{ mwtype: 'struct', mwsize: [2, 1], mwdata: {
+                    : this.emptyStack
+                        ? [] : [{ mwtype: 'struct', mwsize: [2, 1], mwdata: {
                         name: ['inner', 'outer'], file: ['fixture.m', 'fixture.m'], line: [9, 4]
                     } }] }
             case 'dbup': this.frame++; return { result: [] }
@@ -271,6 +273,66 @@ describe('Standalone TCP DAP', () => {
         assert.ok(response.seq < (await client.event('stopped', 2)).seq)
         assert.equal((await client.request('stackTrace', { threadId: 0 })).success, true)
     })
+
+    it('initializes an existing MATLAB pause before Attach configures breakpoints', async () => {
+        matlab.emit(IMVM.Events.stateChange, MatlabMVMConnectionState.DISCONNECTED)
+        const pending = createResolvablePromise<void>()
+        matlab.stackWait = pending
+        const probe = once(matlab, 'read-stack')
+        matlab.emit(IMVM.Events.promptChange, PromptState.DEBUG, true)
+        await probe
+
+        const client = await connect()
+        assert.equal((await client.request('initialize', { adapterID: 'MATLAB' })).success, true)
+        const requestedAttach = once(client.peer, 'data')
+        const attaching = client.request('attach', { token, resumePausedExecution: true })
+        await requestedAttach
+        assert.equal(server.pause, undefined)
+        assert.deepEqual(matlab.evals, [])
+        pending.resolve()
+        assert.equal((await attaching).success, true)
+        await client.event('initialized')
+
+        const source = { path: path.resolve('fixture.m') }
+        assert.equal((await client.request('setBreakpoints', { source, breakpoints: [] })).success, true)
+        assert.equal((await client.request('configurationDone')).success, true)
+        await client.event('stopped')
+        assert.equal((await client.request('next', { threadId: 0 })).success, true)
+        assert.equal((await client.request('terminate')).success, true)
+        assert.deepEqual(matlab.evals.map(command => command.match(/, (.*); end/)?.[1]), ['dbstep', 'dbquit'])
+    })
+
+    it('does not invent an initial pause from an empty MATLAB stack', async () => {
+        matlab.emit(IMVM.Events.stateChange, MatlabMVMConnectionState.DISCONNECTED)
+        matlab.emptyStack = true
+        matlab.emit(IMVM.Events.promptChange, PromptState.DEBUG, true)
+        const client = await connect()
+        await client.attach(true, true)
+        assert.equal(server.pause, undefined)
+        assert.equal((await client.request('next', { threadId: 0 })).success, false)
+        assert.deepEqual(matlab.evals, [])
+    })
+
+    for (const change of ['native stop', 'DBCont', 'READY', 'connection lost']) {
+        it(`ignores an initial stack result after ${change}`, async () => {
+            matlab.emit(IMVM.Events.stateChange, MatlabMVMConnectionState.DISCONNECTED)
+            const pending = createResolvablePromise<void>()
+            matlab.stackWait = pending
+            const probe = once(matlab, 'read-stack')
+            matlab.emit(IMVM.Events.promptChange, PromptState.DEBUG, true)
+            await probe
+            if (change === 'native stop') matlab.stop()
+            else if (change === 'DBCont') matlab.continue()
+            else if (change === 'READY') matlab.emit(IMVM.Events.promptChange, PromptState.READY, true)
+            else matlab.emit(IMVM.Events.stateChange, MatlabMVMConnectionState.DISCONNECTED)
+            const expected = server.pause
+            pending.resolve()
+            await new Promise<void>(resolve => setImmediate(resolve))
+            assert.equal(server.pause, expected)
+            assert.equal(logs.some(line => line.includes('source=initial dbstack') && line.includes('enter pause=')), false)
+            assert.deepEqual(matlab.evals, [])
+        })
+    }
 
     it('requires explicit stdio opt-in and an attachment token', async () => {
         assert.equal(readTcpDebugOptions({}, true), undefined)

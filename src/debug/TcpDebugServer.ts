@@ -10,6 +10,7 @@ import TcpBreakpoints from './TcpBreakpoints'
 import { IMVM, MatlabMVMConnectionState, PromptState } from '../mvm/impl/MVM'
 import type ExecutionCodeActionProvider from '../providers/lspCommands/ExecutionCodeActionProvider'
 import type { RunFileExecutionToken } from '../providers/lspCommands/ExecutionCodeActionProvider'
+import { createResolvablePromise, type ResolvablePromise } from '../utils/PromiseUtils'
 
 const host = '127.0.0.1'
 const threadId = 0
@@ -290,13 +291,15 @@ class TcpDebugSession extends dap.DebugSession {
                 } satisfies DebugProtocol.Capabilities
                 this.reply(response)
                 return
-            case 'attach':
+            case 'attach': {
                 if (this.state !== 'initialized') throw new Error('Initialize the DAP connection before Attach.')
                 if (!this.server.authenticate(args.token)) {
                     this.fail(response, 'The MATLAB DAP attachment token is invalid.')
                     this.close()
                     return
                 }
+                const initializingPause = this.server.initialPauseReady
+                if (initializingPause !== undefined) await initializingPause
                 if (this.server.hasPendingRecovery) {
                     this.fail(response, 'An earlier MATLAB debug operation is pending. Retry after it settles or reconnect MATLAB.')
                     this.close()
@@ -313,6 +316,7 @@ class TcpDebugSession extends dap.DebugSession {
                 this.reply(response)
                 this.sendEvent(new dap.InitializedEvent())
                 return
+            }
             case 'disconnect':
             case 'terminate': {
                 const terminate = request.command === 'terminate'
@@ -517,6 +521,8 @@ export default class TcpDebugServer {
     private matlabLifetime = new AbortController()
     private generation = 0
     private pauseSequence = 0
+    private needsInitialPause = true
+    private initialPause?: ResolvablePromise<void>
     private stopped?: number
     private idle = false
     private prompt?: PromptState
@@ -719,15 +725,60 @@ export default class TcpDebugServer {
         return true
     }
 
+    get initialPauseReady (): Promise<void> | undefined {
+        return this.initialPause
+    }
+
+    private finishInitialPause (): void {
+        this.needsInitialPause = false
+        this.initialPause?.resolve()
+        this.initialPause = undefined
+    }
+
+    private async checkInitialPause (): Promise<void> {
+        if (!this.needsInitialPause || this.initialPause !== undefined || !this.mvm.isReady()) return
+        const generation = this.generation
+        const pending = createResolvablePromise()
+        this.initialPause = pending
+        try {
+            const snapshot: unknown = await this.mvm.feval('dbstack', 1, ['-completenames'])
+            if (this.initialPause !== pending || !this.hasGeneration(generation) || this.prompt !== PromptState.DEBUG) return
+            const line = this.initialStackLine(snapshot)
+            if (line !== undefined) {
+                this.finishInitialPause()
+                this.enterPause('initial dbstack', line)
+            }
+        } catch {
+            this.trace('Initial MATLAB debug stack query failed.')
+        } finally {
+            if (this.initialPause === pending) this.initialPause = undefined
+            pending.resolve()
+        }
+    }
+
+    private initialStackLine (snapshot: unknown): number | undefined {
+        if (typeof snapshot !== 'object' || snapshot === null || 'error' in snapshot ||
+            !('result' in snapshot) || !Array.isArray(snapshot.result)) return
+        const first: unknown = snapshot.result[0]
+        if (typeof first !== 'object' || first === null) return
+        let line: unknown
+        if ('mwdata' in first) {
+            const data = first.mwdata
+            if (typeof data === 'object' && data !== null && 'line' in data && Array.isArray(data.line)) line = data.line[0]
+        } else if ('line' in first) line = first.line
+        if (typeof line === 'number' && Number.isSafeInteger(line) && line !== 0) return line
+    }
+
     private readonly onBreakpointChange = (): void => {
         this.session?.refreshBreakpoints(true)
     }
 
     private readonly onStop = (_file?: string, line?: number): void => {
+        this.finishInitialPause()
         this.enterPause('DBStop', line)
     }
 
-    private enterPause (source: 'DBStop' | 'DBExit', line?: number): void {
+    private enterPause (source: 'DBStop' | 'DBExit' | 'initial dbstack', line?: number): void {
         if (!this.mvm.isReady() || this.stopped !== undefined) {
             this.trace(`source=${source} line=${line ?? '-'} ignored pause=${this.stopped ?? '-'}`)
             return
@@ -740,6 +791,7 @@ export default class TcpDebugServer {
     }
 
     private readonly onContinue = (): void => {
+        this.finishInitialPause()
         this.leavePause('DBCont')
     }
 
@@ -751,6 +803,7 @@ export default class TcpDebugServer {
 
     private readonly onExit = (debuggerStillActive: boolean): void => {
         this.trace(`source=DBExit debuggerStillActive=${String(debuggerStillActive)} previousPause=${this.stopped ?? '-'}`)
+        this.finishInitialPause()
         if (debuggerStillActive) {
             this.stopped = undefined
             this.enterPause('DBExit')
@@ -765,16 +818,21 @@ export default class TcpDebugServer {
         this.prompt = state
         this.idle = state === PromptState.READY && idle
         if (this.idle) {
+            this.finishInitialPause()
             this.run = undefined
             this.adoptedPauseOwner = undefined
             this.leavePause('READY')
             this.session?.refreshBreakpoints()
+        } else if (state === PromptState.DEBUG && idle) {
+            void this.checkInitialPause()
         }
     }
 
     private readonly onMatlabState = (state: MatlabMVMConnectionState): void => {
         if (state !== MatlabMVMConnectionState.DISCONNECTED) return
         this.generation++
+        this.finishInitialPause()
+        this.needsInitialPause = true
         this.adoptedPauseOwner = undefined
         this.submittedStopPause = undefined
         this.recovering = undefined
@@ -796,6 +854,7 @@ export default class TcpDebugServer {
     dispose (): void {
         if (this.disposed) return
         this.disposed = true
+        this.finishInitialPause()
         this.recovering = undefined
         this.matlabLifetime.abort(new Error('The MATLAB DAP server closed.'))
         this.removeRunListener()
